@@ -2,6 +2,7 @@ package com.lagradost
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
@@ -84,7 +85,7 @@ private val TMDB_HOSTS = listOf(
     "https://api.themoviedb.org/3"
 )
 
-// Định danh nội bộ: "vidscmov:movie:<id>" / "vidscmov:tv:<id>" / "vidscmov:tv:<id>:<s>:<e>".
+// Định danh nội bộ: "vidsrcsu:movie:<id>" / "vidsrcsu:tv:<id>" / "vidsrcsu:tv:<id>:<s>:<e>".
 // CloudStream có thể tự thêm mainUrl vào trước chuỗi này (fixUrl) nên LUÔN phân tích bằng regex.
 private val ID_REGEX = Regex("""(movie|tv):(\d+)(?::(\d+):(\d+))?""")
 
@@ -120,7 +121,7 @@ private fun parseRef(s: String): Ref? {
 // =====================================================================================
 // 2. DNS IPv4 + DoH (1.1.1.1 & 8.8.8.8) CHO ANDROID 7 / MẠNG VN
 // =====================================================================================
-private object VidscmovDns {
+private object VidsrcsuDns {
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
     private const val TTL_MS = 300_000L
 
@@ -208,7 +209,7 @@ private object VidscmovDns {
 // =====================================================================================
 // 3. SERVER HTTP NỘI BỘ 127.0.0.1 (LRU 16 MỤC ~2MB) PHỤC VỤ PHỤ ĐỀ UTF-8 CHO EXOPLAYER
 // =====================================================================================
-private object VidscmovSubServer {
+private object VidsrcsuSubServer {
     private const val MAX_CACHE_ITEMS = 16
     private val lock = Any()
     private val counter = AtomicInteger(0)
@@ -232,7 +233,7 @@ private object VidscmovSubServer {
                     handleSocket(sock)
                 }
             }
-            worker.name = "Vidscmov-SubServer"
+            worker.name = "Vidsrcsu-SubServer"
             worker.isDaemon = true
             worker.start()
             return boundPort
@@ -299,7 +300,7 @@ private object VidscmovSubServer {
 //     - Cắt đúng byte ảnh giả /plp/ -> /staticp/<ck>/<hash>/<id>-<hex>.jpg (và fallback TS)
 //     - Stream segment theo buffer 16KB + hỗ trợ Range/206 cho TV Box Android 7 RAM 1GB
 // =====================================================================================
-private object VidscmovLocalProxy {
+private object VidsrcsuLocalProxy {
     private const val MAX_SESSIONS = 8
     private const val MAX_MANIFEST_CACHE = 16
     private const val MAX_MANIFEST_BYTES = 2 * 1024 * 1024
@@ -374,7 +375,7 @@ private object VidscmovLocalProxy {
 
     private val workers: ExecutorService by lazy {
         Executors.newFixedThreadPool(4) { r ->
-            Thread(r, "Vidscmov-Proxy").apply { isDaemon = true }
+            Thread(r, "Vidsrcsu-Proxy").apply { isDaemon = true }
         }
     }
 
@@ -412,7 +413,7 @@ private object VidscmovLocalProxy {
             .build()
 
         val ipv4Compat = OkHttpClient.Builder()
-            .dns(VidscmovDns.ipv4SystemFirst)
+            .dns(VidsrcsuDns.ipv4SystemFirst)
             .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
@@ -422,7 +423,7 @@ private object VidscmovLocalProxy {
             .build()
 
         val dohCompat = OkHttpClient.Builder()
-            .dns(VidscmovDns.dohFirst)
+            .dns(VidsrcsuDns.dohFirst)
             .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
@@ -455,7 +456,7 @@ private object VidscmovLocalProxy {
                     }
                 }
             }
-            acceptor.name = "Vidscmov-ProxyAccept"
+            acceptor.name = "Vidsrcsu-ProxyAccept"
             acceptor.isDaemon = true
             acceptor.start()
             return boundPort
@@ -1159,8 +1160,8 @@ private object VidscmovLocalProxy {
 //    - Dự phòng Wyzie Subs (sub.wyzie.ru - hỗ trợ trực tiếp TMDB/IMDb, keyless)
 //    - Tự giải nén .zip / .gz, bỏ qua .rar / .7z, chuẩn hóa UTF-8 / UTF-16 / Windows-1258
 // =====================================================================================
-private object VidscmovSubtitles {
-    private const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
+private object VidsrcsuSubtitles {
+    private const val SUBDL_API_KEY = ""
     private const val MAX_ARCHIVE_BYTES = 2_097_152
     private const val TARGET_OS_VI = 2
     private const val TARGET_OS_EN = 1
@@ -1204,23 +1205,23 @@ private object VidscmovSubtitles {
         val cleanLabel = label.trim()
         if (cleanLabel.isNotEmpty()) {
             val norm = normalizeLang(cleanLabel)
-            if (norm == "vi") return "vi" to "Tiếng Việt [Vidscmov]"
-            if (norm == "en") return "en" to "English [Vidscmov]"
-            return norm to "$cleanLabel [Vidscmov]"
+            if (norm == "vi") return "vi" to "Tiếng Việt [Vidsrcsu]"
+            if (norm == "en") return "en" to "English [Vidsrcsu]"
+            return norm to "$cleanLabel [Vidsrcsu]"
         }
         val decoded = runCatching { URLDecoder.decode(url, "UTF-8") }.getOrDefault(url).lowercase()
         val filePart = decoded.substringBefore('?').substringAfterLast('/')
         return when {
             Regex("""(^|[._\-/])(vi|vie|viet|vietnamese)([._\-/]|$)""").containsMatchIn(filePart) ||
                 decoded.contains("lang=vi") || decoded.contains("language=vi") || decoded.contains("vietnamese") ->
-                "vi" to "Tiếng Việt [Vidscmov]"
+                "vi" to "Tiếng Việt [Vidsrcsu]"
             Regex("""(^|[._\-/])(en|eng|english)([._\-/]|$)""").containsMatchIn(filePart) ||
                 decoded.contains("lang=en") || decoded.contains("language=en") || decoded.contains("english") ->
-                "en" to "English [Vidscmov]"
+                "en" to "English [Vidsrcsu]"
             else -> {
                 val base = filePart.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
                 val tag = if (base.length in 2..20) base.replaceFirstChar { it.uppercase() } else "Sub"
-                "other" to "$tag [Vidscmov]"
+                "other" to "$tag [Vidsrcsu]"
             }
         }
     }
@@ -1463,7 +1464,7 @@ private object VidscmovSubtitles {
                 return null
             }
             val finalSub = bestText ?: return null
-            return VidscmovSubServer.hostSubtitle(bestExt, finalSub.toByteArray(Charsets.UTF_8))
+            return VidsrcsuSubServer.hostSubtitle(bestExt, finalSub.toByteArray(Charsets.UTF_8))
         }
 
         // 2. Giải nén GZIP (OpenSubtitles .gz)
@@ -1472,7 +1473,7 @@ private object VidscmovSubtitles {
                 val unzipped = GZIPInputStream(ByteArrayInputStream(raw)).use { readBoundedBytes(it, MAX_ARCHIVE_BYTES) }
                 val text = decodeTextBytes(unzipped)
                 if (!looksLikeSubtitle(text)) return null
-                VidscmovSubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
+                VidsrcsuSubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
             } catch (_: Throwable) {
                 null
             }
@@ -1489,7 +1490,7 @@ private object VidscmovSubtitles {
         // 4. Văn bản phụ đề thuần (.srt/.vtt/.ass/.ssa)
         val text = decodeTextBytes(raw)
         if (!looksLikeSubtitle(text)) return null
-        return VidscmovSubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
+        return VidsrcsuSubServer.hostSubtitle(detectExt(text), text.toByteArray(Charsets.UTF_8))
     }
 
     private fun fromOpenSubtitlesQuota(
@@ -1744,7 +1745,7 @@ private object VidscmovSubtitles {
 // =====================================================================================
 // 5. CÁC HÀM GỌI API HỖ TRỢ (OMDb & Trakt)
 // =====================================================================================
-private object VidscmovApiServices {
+private object VidsrcsuApiServices {
     suspend fun getOmdbData(imdbId: String): String? {
         if (OMDB_API_KEY.isBlank() || OMDB_API_KEY.startsWith("YOUR_")) return null
         return try {
@@ -1797,13 +1798,13 @@ private object VidscmovApiServices {
 }
 
 // =====================================================================================
-// 6. LỚP PROVIDER CHÍNH VIDSCMOV (vidsrc.mov)
+// 6. LỚP PROVIDER CHÍNH VIDSRCSU (vidsrc.su)
 // =====================================================================================
-class VidscmovProvider : MainAPI() {
+class VidsrcsuProvider : MainAPI() {
     // mainUrl KHÔNG được là địa chỉ proxy TMDB: CloudStream ghép mainUrl vào trước mọi url không bắt đầu bằng http
-    // (vd "vidscmov:tv:1" -> "<proxy>/3/vidscmov:tv:1") làm load() phân tích sai và báo "This provider does not exist".
-    override var mainUrl = "https://vidsrc.mov"
-    override var name = "Vidscmov"
+    // (vd "vidsrcsu:tv:1" -> "<proxy>/3/vidsrcsu:tv:1") làm load() phân tích sai và báo "This provider does not exist".
+    override var mainUrl = "https://vidsrc.su"
+    override var name = "Vidsrcsu"
     override var lang = "en"
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
@@ -1818,7 +1819,7 @@ class VidscmovProvider : MainAPI() {
 
     private val subClients: List<OkHttpClient> by lazy {
         val primary = OkHttpClient.Builder()
-            .dns(VidscmovDns.ipv4SystemFirst)
+            .dns(VidsrcsuDns.ipv4SystemFirst)
             .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(7, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
@@ -1827,7 +1828,7 @@ class VidscmovProvider : MainAPI() {
             .build()
 
         val dohBuilder = OkHttpClient.Builder()
-            .dns(VidscmovDns.dohFirst)
+            .dns(VidsrcsuDns.dohFirst)
             .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(7, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
@@ -1889,7 +1890,7 @@ class VidscmovProvider : MainAPI() {
                 home.add(
                     newMovieSearchResponse(
                         title,
-                        "vidscmov:$mediaType:$id",
+                        "vidsrcsu:$mediaType:$id",
                         if (mediaType == "tv") TvType.TvSeries else TvType.Movie
                     ) {
                         this.posterUrl = poster(item.optString("poster_path"))
@@ -1921,7 +1922,7 @@ class VidscmovProvider : MainAPI() {
                 out.add(
                     newMovieSearchResponse(
                         title,
-                        "vidscmov:$mediaType:$id",
+                        "vidsrcsu:$mediaType:$id",
                         if (mediaType == "tv") TvType.TvSeries else TvType.Movie
                     ) {
                         this.posterUrl = poster(item.optString("poster_path"))
@@ -1962,7 +1963,7 @@ class VidscmovProvider : MainAPI() {
                 year = year
             )
 
-            val canonical = "vidscmov:$mediaType:$tmdbIdInt"
+            val canonical = "vidsrcsu:$mediaType:$tmdbIdInt"
             if (mediaType == "tv") {
                 val episodes = mutableListOf<Episode>()
                 val seasonsCount = json.optInt("number_of_seasons", 1)
@@ -1975,7 +1976,7 @@ class VidscmovProvider : MainAPI() {
                             val sn = ep.optInt("season_number", s)
                             val en = ep.optInt("episode_number", e + 1)
                             episodes.add(
-                                newEpisode("vidscmov:tv:$tmdbIdInt:$sn:$en") {
+                                newEpisode("vidsrcsu:tv:$tmdbIdInt:$sn:$en") {
                                     this.name = ep.optString("name")
                                     this.episode = en
                                     this.season = sn
@@ -2006,133 +2007,6 @@ class VidscmovProvider : MainAPI() {
             ClipboardLogger.logAndCopy("load Error", "$url -> ${e.message}")
             return null
         }
-    }
-
-    // =====================================================================================
-    // CÁC HÀM GIẢI MÃ (DECRYPTORS) TỪ VIDSRC — DÙNG android.util.Base64 (AN TOÀN ANDROID 7 API 24)
-    // =====================================================================================
-    private fun b64Decode(input: String): String {
-        val normalized = input.trim().replace("-", "+").replace("_", "/")
-        val pad = (4 - normalized.length % 4) % 4
-        val padded = if (pad == 0) normalized else normalized + "=".repeat(pad)
-        return String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
-    }
-
-    private fun decodeUrl(encType: String, url: String): String? {
-        return when (encType) {
-            "NdonQLf1Tzyx7bMG" -> bMGyx71TzQLfdonN(url)
-            "sXnL9MQIry" -> Iry9MQXnLs(url)
-            "IhWrImMIGL" -> IGLImMhWrI(url)
-            "xTyBxQyGTA" -> GTAxQyTyBx(url)
-            "ux8qjPHC66" -> C66jPHx8qu(url)
-            "eSfH1IRMyL" -> MyL1IRSfHe(url)
-            "KJHidj7det" -> detdj7JHiK(url)
-            "o2VSUnjnZl" -> nZlUnj2VSo(url)
-            "Oi3v1dAlaM" -> laM1dAi3vO(url)
-            "TsA2KGDGux" -> GuxKGDsA2T(url)
-            "JoAHUMCLXV" -> LXVUMCoAHJ(url)
-            else -> null
-        }
-    }
-
-    private fun bMGyx71TzQLfdonN(a: String): String {
-        val b = 3
-        val c = mutableListOf<String>()
-        var d = 0
-        while (d < a.length) {
-            c.add(a.substring(d, minOf(d + b, a.length)))
-            d += b
-        }
-        return c.reversed().joinToString("")
-    }
-
-    private fun Iry9MQXnLs(a: String): String {
-        val b = "pWB9V)[*4I`nJpp?ozyB~dbr9yt!_n4u"
-        val d = a.chunked(2).map { Char(it.toInt(16)) }.joinToString("")
-        var c = ""
-        for (e in d.indices) { c += Char(d[e].code xor b[e % b.length].code) }
-        var e = ""
-        for (ch in c) { e += Char(ch.code - 3) }
-        return b64Decode(e)
-    }
-
-    private fun IGLImMhWrI(a: String): String {
-        val b = a.reversed()
-        val c = b.map {
-            when (it) {
-                in 'a'..'m', in 'A'..'M' -> it + 13
-                in 'n'..'z', in 'N'..'Z' -> it - 13
-                else -> it
-            }
-        }.joinToString("")
-        val d = c.reversed()
-        return b64Decode(d)
-    }
-
-    private fun GTAxQyTyBx(a: String): String {
-        val b = a.reversed()
-        val c = b.filterIndexed { index, _ -> index % 2 == 0 }
-        return b64Decode(c)
-    }
-
-    private fun C66jPHx8qu(a: String): String {
-        val b = a.reversed()
-        val c = "X9a(O;FMV2-7VO5x;Ao:dN1NoFs?j,"
-        val d = b.chunked(2).map { Char(it.toInt(16)) }.joinToString("")
-        var e = ""
-        for (i in d.indices) { e += Char(d[i].code xor c[i % c.length].code) }
-        return e
-    }
-
-    private fun MyL1IRSfHe(a: String): String {
-        val b = a.reversed()
-        val c = b.map { Char(it.code - 1) }.joinToString("")
-        return c.chunked(2).map { Char(it.toInt(16)) }.joinToString("")
-    }
-
-    private fun detdj7JHiK(a: String): String {
-        val b = a.substring(10, a.length - 16)
-        val c = "3SAY~#%Y(V%>5d/Yg\"\$G[Lh1rK4a;7ok"
-        val d = b64Decode(b)
-        val e = c.repeat((d.length + c.length - 1) / c.length).substring(0, d.length)
-        var f = ""
-        for (i in d.indices) { f += Char(d[i].code xor e[i].code) }
-        return f
-    }
-
-    private fun nZlUnj2VSo(a: String): String {
-        val b = mapOf(
-            'x' to 'a', 'y' to 'b', 'z' to 'c', 'a' to 'd', 'b' to 'e', 'c' to 'f', 'd' to 'g',
-            'e' to 'h', 'f' to 'i', 'g' to 'j', 'h' to 'k', 'i' to 'l', 'j' to 'm', 'k' to 'n',
-            'l' to 'o', 'm' to 'p', 'n' to 'q', 'o' to 'r', 'p' to 's', 'q' to 't', 'r' to 'u',
-            's' to 'v', 't' to 'w', 'u' to 'x', 'v' to 'y', 'w' to 'z',
-            'X' to 'A', 'Y' to 'B', 'Z' to 'C', 'A' to 'D', 'B' to 'E', 'C' to 'F', 'D' to 'G',
-            'E' to 'H', 'F' to 'I', 'G' to 'J', 'H' to 'K', 'I' to 'L', 'J' to 'M', 'K' to 'N',
-            'L' to 'O', 'M' to 'P', 'N' to 'Q', 'O' to 'R', 'P' to 'S', 'Q' to 'T', 'R' to 'U',
-            'S' to 'V', 'T' to 'W', 'U' to 'X', 'V' to 'Y', 'W' to 'Z'
-        )
-        return a.map { b[it] ?: it }.joinToString("")
-    }
-
-    private fun laM1dAi3vO(a: String): String {
-        val d = b64Decode(a.reversed())
-        var e = ""
-        for (ch in d) { e += Char(ch.code - 5) }
-        return e
-    }
-
-    private fun GuxKGDsA2T(a: String): String {
-        val d = b64Decode(a.reversed())
-        var e = ""
-        for (ch in d) { e += Char(ch.code - 7) }
-        return e
-    }
-
-    private fun LXVUMCoAHJ(a: String): String {
-        val d = b64Decode(a.reversed())
-        var e = ""
-        for (ch in d) { e += Char(ch.code - 3) }
-        return e
     }
 
     // =====================================================================================
@@ -2208,7 +2082,7 @@ class VidscmovProvider : MainAPI() {
                             low.contains("preview") || low.contains("trickplay") || low.endsWith(".bif")
                         ) return
                         if (!seenSubUrls.add(u)) return
-                        val (langCode, displayLabel) = VidscmovSubtitles.guessLangFromUrlOrLabel(u, rawLabel)
+                        val (langCode, displayLabel) = VidsrcsuSubtitles.guessLangFromUrlOrLabel(u, rawLabel)
                         synchronized(capturedSubs) {
                             if (capturedSubs.size < 20) {
                                 capturedSubs.add(NativeSubTrack(u, displayLabel, langCode))
@@ -2306,7 +2180,7 @@ class VidscmovProvider : MainAPI() {
                     val subRegex = Regex("""\.(vtt|srt|ass|ssa)(\?|$)""", RegexOption.IGNORE_CASE)
                     val heavyAssetRegex = Regex("""\.(png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|eot)(\?|$)""", RegexOption.IGNORE_CASE)
                     val antiWvRegex = Regex(
-                        """(?:disable-devtool|wvdetect|wv_beacon\.php|aclib\.js|adcheck\.js)""",
+                        """(?:disable-devtool|wvdetect|wv_beacon\.php|aclib\.js|adcheck\.js|alchemmauls\.com|1414\.hexa\.su)""",
                         RegexOption.IGNORE_CASE
                     )
                     val subFrameHintRegex = Regex(
@@ -2366,7 +2240,8 @@ class VidscmovProvider : MainAPI() {
                         }
                     }
 
-                    val fakePopup = "try{window.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}"
+                    val fakePopup = "try{window.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}" +
+                        "try{Object.defineProperty(navigator,'userAgentData',{configurable:true,get:function(){return {brands:[{brand:'Google Chrome',version:'131'},{brand:'Chromium',version:'131'},{brand:'Not_A Brand',version:'24'}],mobile:false,platform:'Windows'};}});}catch(e){}"
                     val clickJs = "(function(){function fire(el){if(!el)return;try{el.click();}catch(e){}}" +
                         "fire(document.getElementById('bigPlay'));" +
                         "fire(document.querySelector('.jw-icon-display,.jw-display-icon-container,.jw-bigplay,[aria-label=Play],.vjs-big-play-button,.play-btn'));" +
@@ -2447,6 +2322,7 @@ class VidscmovProvider : MainAPI() {
                             val u = request?.url?.toString() ?: return false
                             val ok = u.startsWith(pageUrl.substringBefore("?")) ||
                                 u.contains("stellarconductornexus.com") ||
+                                u.contains("vidsrc.su") ||
                                 (targetHost.isNotEmpty() && u.contains(targetHost))
                             if (!ok) {
                                 synchronized(seen) {
@@ -2454,6 +2330,12 @@ class VidscmovProvider : MainAPI() {
                                 }
                             }
                             return !ok
+                        }
+
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            if (!finished.get()) {
+                                try { view?.evaluateJavascript(fakePopup, null) } catch (_: Throwable) {}
+                            }
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
@@ -2486,8 +2368,8 @@ class VidscmovProvider : MainAPI() {
 
     // =====================================================================================
     // 8. HÀM CHÍNH: LOAD LINKS
-    //    vidsrc.mov -> vidsrc.sh -> stellarconductornexus.com (embed) -> player (WebView)
-    //    -> pre-seed & phát qua VidscmovLocalProxy (127.0.0.1) chống lỗi ExoPlayer 2004 (403)
+    //    vidsrc.su -> vidsrc.sh -> stellarconductornexus.com (embed) -> player (WebView)
+    //    -> pre-seed & phát qua VidsrcsuLocalProxy (127.0.0.1) chống lỗi ExoPlayer 2004 (403)
     //    + tải song song phụ đề 2 VI + 1 EN (OpenSubs, SubDL, Wyzie) + track WebView
     // =====================================================================================
     private fun cleanJsUrl(s: String) = s.replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
@@ -2505,7 +2387,7 @@ class VidscmovProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        ClipboardLogger.reset("=== Vidscmov loadLinks: $data ===")
+        ClipboardLogger.reset("=== Vidsrcsu loadLinks: $data ===")
         val ref = parseRef(data)
         if (ref == null) {
             ClipboardLogger.logAndCopy("Error", "Invalid data format: $data")
@@ -2521,11 +2403,11 @@ class VidscmovProvider : MainAPI() {
             return false
         }
 
-        VidscmovApiServices.sendTraktScrobble("start", type, tmdbId, 0f, season, episode)
+        VidsrcsuApiServices.sendTraktScrobble("start", type, tmdbId, 0f, season, episode)
 
         val cachedMeta = mediaMetaCache["$type:$tmdbId"]
         val subPool = Executors.newFixedThreadPool(3)
-        val subFutures = VidscmovSubtitles.submitAll(
+        val subFutures = VidsrcsuSubtitles.submitAll(
             pool = subPool,
             clients = subClients,
             tmdbId = tmdbId,
@@ -2535,6 +2417,11 @@ class VidscmovProvider : MainAPI() {
             isTv = isTv
         )
 
+        val suEmbed = if (!isTv) {
+            "https://vidsrc.su/embed/movie/$tmdbId"
+        } else {
+            "https://vidsrc.su/embed/tv/$tmdbId/$season/$episode"
+        }
         val shEmbed = if (!isTv) {
             "https://vidsrc.sh/embed/movie/$tmdbId/"
         } else {
@@ -2548,7 +2435,7 @@ class VidscmovProvider : MainAPI() {
 
         val capturedSubs = mutableListOf<NativeSubTrack>()
         var bestSniff: SniffResult? = null
-        var bestPreseed: VidscmovLocalProxy.PreseedResult? = null
+        var bestPreseed: VidsrcsuLocalProxy.PreseedResult? = null
         var refererForWv = "https://stellarconductornexus.com/"
 
         try {
@@ -2593,8 +2480,8 @@ class VidscmovProvider : MainAPI() {
                         "url=${sniff.url} | ref=${capRef.ifEmpty { "-" }} | orig=${capOrig.ifEmpty { "-" }} | subFrames=${sniff.subFrameOrigins.take(4)} | tok=${sniff.tokenParam?.first ?: "-"} | requests=$seenSize"
                     )
 
-                    val session = VidscmovLocalProxy.createSession(sniff, pageOrigin)
-                    val preseed = VidscmovLocalProxy.preseedManifest(session, sniff.url)
+                    val session = VidsrcsuLocalProxy.createSession(sniff, pageOrigin)
+                    val preseed = VidsrcsuLocalProxy.preseedManifest(session, sniff.url)
                     ClipboardLogger.logAndCopy(
                         "Proxy Lần $attempt",
                         "ok=${preseed.ok} http=${preseed.httpCode} profile=${preseed.profileName} client=${preseed.clientName} bytes=${preseed.rawSize} master=${preseed.isMaster} sepAudio=${preseed.hasSeparateAudio}"
@@ -2614,8 +2501,42 @@ class VidscmovProvider : MainAPI() {
                 }
             }
 
+            // Dự phòng lần 3: mở trực tiếp vidsrc.su/embed/... nếu vidsrc.sh thất bại hoặc 403 cả 2 lần
+            if (bestPreseed == null || !bestPreseed.ok) {
+                try {
+                    refererForWv = "https://vidsrc.su/"
+                    ClipboardLogger.logAndCopy("Lần 3 (vidsrc.su)", "Mở WebView dự phòng: $suEmbed")
+                    val seen3 = mutableListOf<String>()
+                    val sniff3 = sniffStream(suEmbed, refererForWv, BROWSER_UA, seen3, capturedSubs)
+                    val seen3Size = synchronized(seen3) { seen3.size }
+                    if (sniff3 != null) {
+                        val capRef3 = sniff3.requestHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value.orEmpty()
+                        val capOrig3 = sniff3.requestHeaders.entries.firstOrNull { it.key.equals("Origin", true) }?.value.orEmpty()
+                        ClipboardLogger.logAndCopy(
+                            "Lần 3 kết quả",
+                            "url=${sniff3.url} | ref=${capRef3.ifEmpty { "-" }} | orig=${capOrig3.ifEmpty { "-" }} | subFrames=${sniff3.subFrameOrigins.take(4)} | requests=$seen3Size"
+                        )
+                        val session3 = VidsrcsuLocalProxy.createSession(sniff3, "https://vidsrc.su")
+                        val preseed3 = VidsrcsuLocalProxy.preseedManifest(session3, sniff3.url)
+                        ClipboardLogger.logAndCopy(
+                            "Proxy Lần 3",
+                            "ok=${preseed3.ok} http=${preseed3.httpCode} profile=${preseed3.profileName} client=${preseed3.clientName} bytes=${preseed3.rawSize}"
+                        )
+                        if (bestSniff == null || preseed3.ok) {
+                            bestSniff = sniff3
+                            bestPreseed = preseed3
+                        }
+                    } else {
+                        ClipboardLogger.logAndCopy("Lần 3 kết quả", "url=null | requests=$seen3Size")
+                    }
+                } catch (e: Exception) {
+                    if (e is java.util.concurrent.CancellationException) throw e
+                    ClipboardLogger.error("Attempt 3", "Lỗi bắt stream vidsrc.su", e)
+                }
+            }
+
             val origin = Regex("""^(https?://[^/]+)""").find(refererForWv)?.groupValues?.get(1)
-                ?: "https://stellarconductornexus.com"
+                ?: "https://vidsrc.su"
             val subHeaders = bestPreseed?.winningHeaders?.takeIf { it.isNotEmpty() } ?: mapOf(
                 "User-Agent" to BROWSER_UA,
                 "Referer" to "$origin/",
@@ -2623,7 +2544,7 @@ class VidscmovProvider : MainAPI() {
             )
 
             // Thu gom & phát phụ đề theo thứ tự ưu tiên: VI ngoài -> VI WebView -> EN ngoài -> EN WebView -> khác
-            val extSubs = VidscmovSubtitles.collectAndSort(subFutures)
+            val extSubs = VidsrcsuSubtitles.collectAndSort(subFutures)
             val nativeSnapshot = synchronized(capturedSubs) { capturedSubs.toList() }
             val emittedUrls = HashSet<String>()
             var subCount = 0
@@ -2637,18 +2558,18 @@ class VidscmovProvider : MainAPI() {
                 emitSub(s.label, s.url)
             }
             for (n in nativeSnapshot.filter { it.langCode == "vi" }) {
-                val hosted = VidscmovSubtitles.hostExternalOrKeep(subClients, n.url, subHeaders, season, episode, "WebView-VI")
+                val hosted = VidsrcsuSubtitles.hostExternalOrKeep(subClients, n.url, subHeaders, season, episode, "WebView-VI")
                 emitSub(n.label, hosted)
             }
             for (s in extSubs.filter { it.langCode == "en" }) {
                 emitSub(s.label, s.url)
             }
             for (n in nativeSnapshot.filter { it.langCode == "en" }.take(2)) {
-                val hosted = VidscmovSubtitles.hostExternalOrKeep(subClients, n.url, subHeaders, season, episode, "WebView-EN")
+                val hosted = VidsrcsuSubtitles.hostExternalOrKeep(subClients, n.url, subHeaders, season, episode, "WebView-EN")
                 emitSub(n.label, hosted)
             }
             for (n in nativeSnapshot.filter { it.langCode != "vi" && it.langCode != "en" }.take(4)) {
-                val hosted = VidscmovSubtitles.hostExternalOrKeep(subClients, n.url, subHeaders, season, episode, "WebView-Sub")
+                val hosted = VidsrcsuSubtitles.hostExternalOrKeep(subClients, n.url, subHeaders, season, episode, "WebView-Sub")
                 emitSub(n.label, hosted)
             }
 
@@ -2660,11 +2581,11 @@ class VidscmovProvider : MainAPI() {
             val sniff = bestSniff
             val preseed = bestPreseed
             if (sniff == null || preseed == null) {
-                ClipboardLogger.logAndCopy("Error", "Không lấy được link stream sau 2 lần thử.")
+                ClipboardLogger.logAndCopy("Error", "Không lấy được link stream sau 3 lần thử (vidsrc.sh x2 + vidsrc.su).")
                 return false
             }
 
-            VidscmovApiServices.sendTraktScrobble("stop", type, tmdbId, 100f, season, episode)
+            VidsrcsuApiServices.sendTraktScrobble("stop", type, tmdbId, 100f, season, episode)
 
             val directHeaders = preseed.winningHeaders
             val directRef = preseed.winningReferer
@@ -2675,7 +2596,7 @@ class VidscmovProvider : MainAPI() {
                     callback.invoke(
                         newExtractorLink(
                             source = this.name,
-                            name = "Vidscmov Proxy (DASH)",
+                            name = "Vidsrcsu Proxy (DASH)",
                             url = preseed.proxyUrl,
                             type = ExtractorLinkType.DASH
                         ) {
@@ -2688,7 +2609,7 @@ class VidscmovProvider : MainAPI() {
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
-                        name = "Vidscmov Direct (DASH)",
+                        name = "Vidsrcsu Direct (DASH)",
                         url = sniff.url,
                         type = ExtractorLinkType.DASH
                     ) {
@@ -2704,7 +2625,7 @@ class VidscmovProvider : MainAPI() {
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
-                        name = "Vidscmov Direct",
+                        name = "Vidsrcsu Direct",
                         url = sniff.url,
                         type = ExtractorLinkType.M3U8
                     ) {
@@ -2721,7 +2642,7 @@ class VidscmovProvider : MainAPI() {
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
-                        name = "Vidscmov Proxy",
+                        name = "Vidsrcsu Proxy",
                         url = preseed.proxyUrl,
                         type = ExtractorLinkType.M3U8
                     ) {
@@ -2752,7 +2673,7 @@ class VidscmovProvider : MainAPI() {
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
-                        name = "Vidscmov Proxy",
+                        name = "Vidsrcsu Proxy",
                         url = preseed.proxyUrl,
                         type = ExtractorLinkType.M3U8
                     ) {
