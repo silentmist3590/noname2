@@ -4,7 +4,7 @@ cloudstream {
     description = "Vidsrcme provider with TMDB Proxy, OMDb, Trakt, OpenSubtitles & SubDL subtitles"
     authors = listOf("silentmist3590")
     status = 1
-    version = 4
+    version = 5
     tvTypes = listOf("Movie", "TvSeries")
     requiresResources = false
     language = "en"
