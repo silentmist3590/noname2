@@ -1,8 +1,6 @@
 package com.lagradost
 
 import com.lagradost.cloudstream3.app
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -87,9 +85,9 @@ object SubtitleFetcher {
         val year: Int?
     )
 
-    suspend fun fetch(q: Query, cb: (SubEntry) -> Unit) = withContext(Dispatchers.IO) {
+    fun fetch(q: Query): List<SubEntry> {
         val pool: ExecutorService = Executors.newFixedThreadPool(4)
-        try {
+        return try {
             val resolved = resolveMeta(q)
             ClipboardLogger.log(
                 "Subs",
@@ -113,18 +111,14 @@ object SubtitleFetcher {
                 merged.addAll(part)
             }
 
-            val seen = HashSet<String>()
-            merged
+            val deduped = merged
                 .distinctBy { it.url }
                 .sortedWith(compareBy<SubEntry> { if (it.langCode == "vi") 0 else 1 }.thenByDescending { it.score })
-                .forEach { c ->
-                    if (seen.add(c.url)) {
-                        cb(c)
-                    }
-                }
-            ClipboardLogger.log("Subs", "Tổng phụ đề online tìm được: ${seen.size}")
+            ClipboardLogger.log("Subs", "Tổng phụ đề online tìm được: ${deduped.size}")
+            deduped
         } catch (t: Throwable) {
             ClipboardLogger.log("Subs", "Lỗi tìm phụ đề: ${t.message}")
+            emptyList()
         } finally {
             pool.shutdownNow()
         }
