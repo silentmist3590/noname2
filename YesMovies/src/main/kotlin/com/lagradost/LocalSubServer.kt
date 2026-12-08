@@ -5,12 +5,12 @@ import java.net.ServerSocket
 import java.net.Socket
 
 /**
- * Server HTTP nội bộ 127.0.0.1 (LRU 32 mục) phục vụ phụ đề đã giải nén (.zip/.gz) về UTF-8 thuần cho ExoPlayer.
+ * Server HTTP nội bộ 127.0.0.1 (LRU 48 mục) phục vụ phụ đề và playlist HLS đã làm sạch cho ExoPlayer.
  */
 object LocalSubServer {
-    private const val MAX_ITEMS = 32
+    private const val MAX_ITEMS = 48
     private val lock = Any()
-    private val files = object : LinkedHashMap<String, ByteArray>(40, 0.75f, true) {
+    private val files = object : LinkedHashMap<String, ByteArray>(56, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
             size > MAX_ITEMS
     }
@@ -57,6 +57,7 @@ object LocalSubServer {
                 out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
             } else {
                 val ct = when {
+                    path.endsWith(".m3u8", true) -> "application/vnd.apple.mpegurl; charset=utf-8"
                     path.endsWith(".vtt", true) -> "text/vtt; charset=utf-8"
                     path.endsWith(".ass", true) || path.endsWith(".ssa", true) -> "text/x-ssa; charset=utf-8"
                     else -> "application/x-subrip; charset=utf-8"
