@@ -9,13 +9,16 @@ import com.lagradost.cloudstream3.CommonActivity
 object ClipboardLogger {
     private const val TAG = "PluginLogger"
 
-    // Ghi nhớ: Chỉ lấy context qua CommonActivity
     private fun getContext(): Context? {
         return try {
             CommonActivity.activity
-        } catch (e: Throwable) {
+        } catch (_: Throwable) {
             null
         }
+    }
+
+    fun log(title: String, message: String) {
+        Log.d(TAG, "[$title] $message")
     }
 
     fun logAndCopy(title: String, message: String) {
