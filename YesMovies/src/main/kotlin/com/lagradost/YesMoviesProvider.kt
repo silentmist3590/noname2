@@ -22,7 +22,6 @@ import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.M3u8Helper
@@ -67,12 +66,20 @@ class YesMoviesProvider : MainAPI() {
     private val tmdbApiKey = "8476a7ab80ad76f0936744df0430e67c"
 
     private val metaCache = ConcurrentHashMap<Int, CachedMeta>()
-    private val cfKiller by lazy { CloudflareKiller() }
 
     @Volatile
     private var cfBlockedUntilMs: Long = 0L
 
-    private val cfWebViewRunning = AtomicBoolean(false)
+    private val cfProbing = AtomicBoolean(false)
+
+    private val fastClient: OkHttpClient by lazy {
+        app.baseClient.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     private val probeClient: OkHttpClient by lazy {
         app.baseClient.newBuilder()
@@ -367,7 +374,7 @@ class YesMoviesProvider : MainAPI() {
     }
 
     // ==========================================
-    // HỖ TRỢ TẢI TRANG QUA CLOUDFLARE & TMDB FALLBACK
+    // HỖ TRỢ TẢI TRANG NHANH & TMDB FALLBACK
     // ==========================================
     private fun isCloudflareChallenge(html: String): Boolean {
         return html.contains("Just a moment", ignoreCase = true) ||
@@ -381,125 +388,42 @@ class YesMoviesProvider : MainAPI() {
         return "https://wsrv.nl/?url=${URLEncoder.encode(orig, "UTF-8")}"
     }
 
-    private suspend fun fetchDocWithCf(url: String, allowWebView: Boolean = true): Pair<Document, String>? {
-        if (System.currentTimeMillis() < cfBlockedUntilMs) {
-            return null
-        }
-
-        try {
-            val res = app.get(
-                url,
-                headers = mapOf("User-Agent" to userAgent),
-                interceptor = cfKiller
-            )
-            if (res.code < 400 && !isCloudflareChallenge(res.text) && res.text.isNotBlank()) {
-                return res.document to res.text
-            }
-        } catch (e: Exception) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            ClipboardLogger.log("YesMovies CF", "app.get lỗi ($url): ${e.message}")
-        }
-
-        if (!allowWebView) return null
-        if (!cfWebViewRunning.compareAndSet(false, true)) return null
-
-        return try {
-            val wvHtml = fetchHtmlViaWebView(url)
-            if (!wvHtml.isNullOrBlank() && !isCloudflareChallenge(wvHtml)) {
-                Jsoup.parse(wvHtml, url) to wvHtml
-            } else {
-                // Tránh làm chậm chuyển tab liên tục nếu bị Turnstile chặn cứng
-                cfBlockedUntilMs = System.currentTimeMillis() + 180_000L
-                null
-            }
-        } finally {
-            cfWebViewRunning.set(false)
-        }
+    private fun parseTmdbPseudoUrl(url: String): Pair<String, Int>? {
+        val m = Regex("""(?:/tmdb/|yesmovies-tmdb:)(movie|tv)[/:](\d+)""", RegexOption.IGNORE_CASE).find(url)
+            ?: return null
+        val mediaType = m.groupValues[1].lowercase()
+        val id = m.groupValues[2].toIntOrNull() ?: return null
+        return mediaType to id
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun fetchHtmlViaWebView(pageUrl: String): String? {
-        return suspendCoroutine { cont ->
-            val handler = Handler(Looper.getMainLooper())
-            handler.post {
-                val ctx: Context? = CommonActivity.activity ?: ClipboardLogger.appContext()
-                if (ctx == null) {
-                    cont.resume(null)
-                    return@post
+    private fun fetchDocFast(url: String): Pair<Document, String>? {
+        if (System.currentTimeMillis() < cfBlockedUntilMs) return null
+        if (!cfProbing.compareAndSet(false, true)) return null
+
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                .header("Accept", "text/html,application/xhtml+xml")
+                .build()
+            fastClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    // Đánh dấu Cloudflare/403 chặn 10 phút để các tab và trang sau tải tức thì qua TMDB
+                    cfBlockedUntilMs = System.currentTimeMillis() + 600_000L
+                    return null
                 }
-                try {
-                    val wv = WebView(ctx)
-                    var finished = false
-                    fun finish(html: String?) {
-                        if (finished) return
-                        finished = true
-                        handler.removeCallbacksAndMessages(null)
-                        try {
-                            wv.stopLoading()
-                            (wv.parent as? ViewGroup)?.removeView(wv)
-                            wv.destroy()
-                        } catch (_: Exception) {
-                        }
-                        cont.resume(html)
-                    }
-
-                    try {
-                        val cm = CookieManager.getInstance()
-                        cm.setAcceptCookie(true)
-                        cm.setAcceptThirdPartyCookies(wv, true)
-                    } catch (_: Throwable) {
-                    }
-
-                    wv.settings.apply {
-                        javaScriptEnabled = true
-                        domStorageEnabled = true
-                        userAgentString = userAgent
-                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                    }
-
-                    fun pollDom(attempt: Int) {
-                        if (finished) return
-                        wv.evaluateJavascript(
-                            "(function(){var t=document.title||'';var h=document.documentElement?document.documentElement.outerHTML:'';if(t.indexOf('Just a moment')!==-1||h.indexOf('cf-chl-')!==-1)return 'CHALLENGE';return h;})()"
-                        ) { raw ->
-                            if (finished) return@evaluateJavascript
-                            val clean = raw?.trim()?.let {
-                                if (it.startsWith("\"") && it.endsWith("\"") && it.length >= 2) {
-                                    runCatching { mapper.readValue<String>(it) }.getOrNull() ?: it
-                                } else it
-                            }
-                            if (!clean.isNullOrBlank() && clean != "CHALLENGE" && clean != "null" && clean.length > 500) {
-                                finish(clean)
-                            } else if (attempt < 8) {
-                                handler.postDelayed({ pollDom(attempt + 1) }, 550L)
-                            } else {
-                                finish(null)
-                            }
-                        }
-                    }
-
-                    wv.webViewClient = object : WebViewClient() {
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            handler.postDelayed({ pollDom(0) }, 600L)
-                        }
-                    }
-
-                    wv.measure(
-                        View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(1280, View.MeasureSpec.EXACTLY)
-                    )
-                    wv.layout(0, 0, 720, 1280)
-                    wv.translationX = -4000f
-                    try {
-                        CommonActivity.activity?.addContentView(wv, ViewGroup.LayoutParams(720, 1280))
-                    } catch (_: Exception) {
-                    }
-                    handler.postDelayed({ finish(null) }, 5_500L)
-                    wv.loadUrl(pageUrl)
-                } catch (_: Exception) {
-                    cont.resume(null)
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank() || isCloudflareChallenge(body)) {
+                    cfBlockedUntilMs = System.currentTimeMillis() + 600_000L
+                    return null
                 }
+                Jsoup.parse(body, url) to body
             }
+        } catch (_: Throwable) {
+            cfBlockedUntilMs = System.currentTimeMillis() + 180_000L
+            null
+        } finally {
+            cfProbing.set(false)
         }
     }
 
@@ -508,7 +432,7 @@ class YesMoviesProvider : MainAPI() {
     // ==========================================
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page <= 1) "$mainUrl/${request.data}/" else "$mainUrl/${request.data}/page/$page/"
-        val fetched = fetchDocWithCf(url, allowWebView = (page <= 1))
+        val fetched = fetchDocFast(url)
         if (fetched != null) {
             val doc = fetched.first
             val items = doc.select("li.TPostMv, div.TPost, article.TPost, div.ml-item, div.flw-item")
@@ -553,7 +477,7 @@ class YesMoviesProvider : MainAPI() {
                     ?: node.get("name")?.asText()?.takeIf { it.isNotBlank() }
                     ?: continue
                 val poster = tmdbPoster(node.get("poster_path")?.asText())
-                val itemUrl = "yesmovies-tmdb:$mediaType:$id"
+                val itemUrl = "$mainUrl/tmdb/$mediaType/$id"
 
                 if (mediaType == "tv") {
                     items.add(newTvSeriesSearchResponse(title, itemUrl, TvType.TvSeries) {
@@ -608,7 +532,7 @@ class YesMoviesProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val url = "$mainUrl/?s=$encoded"
-        val fetched = fetchDocWithCf(url, allowWebView = true)
+        val fetched = fetchDocFast(url)
         if (fetched != null) {
             val items = fetched.first
                 .select("li.TPostMv, div.TPost, article.TPost, div.ml-item, div.flw-item")
@@ -637,7 +561,7 @@ class YesMoviesProvider : MainAPI() {
                     ?: node.get("name")?.asText()?.takeIf { it.isNotBlank() }
                     ?: continue
                 val poster = tmdbPoster(node.get("poster_path")?.asText())
-                val itemUrl = "yesmovies-tmdb:$mediaType:$id"
+                val itemUrl = "$mainUrl/tmdb/$mediaType/$id"
 
                 if (mediaType == "tv") {
                     items.add(newTvSeriesSearchResponse(title, itemUrl, TvType.TvSeries) {
@@ -661,29 +585,29 @@ class YesMoviesProvider : MainAPI() {
     // TẢI CHI TIẾT PHIM & TẬP PHIM (load)
     // ==========================================
     override suspend fun load(url: String): LoadResponse {
-        val isTmdbPseudoUrl = url.startsWith("yesmovies-tmdb:")
+        val tmdbPseudo = parseTmdbPseudoUrl(url)
+        val isTmdbPseudoUrl = tmdbPseudo != null
         var doc: Document? = null
         var html = ""
 
         if (!isTmdbPseudoUrl) {
-            val fetched = fetchDocWithCf(url, allowWebView = true)
+            val fetched = fetchDocFast(url)
             if (fetched != null) {
                 doc = fetched.first
                 html = fetched.second
             }
         }
 
-        val pseudoParts = if (isTmdbPseudoUrl) url.split(":") else emptyList()
-        val isTv = if (isTmdbPseudoUrl) {
-            pseudoParts.getOrNull(1) == "tv"
+        val isTv = if (tmdbPseudo != null) {
+            tmdbPseudo.first == "tv"
         } else {
             url.contains("/serie/") || url.contains("/tv/")
         }
 
         val rawTitle = doc?.selectFirst("h1.Title, h1 a")?.text()?.trim()?.takeIf { it.isNotBlank() }
             ?: doc?.selectFirst("meta[property=og:title]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
-            ?: guessTitleFromUrl(url).ifBlank { "Unknown" }
-        var cleanTitle = cleanMovieTitle(rawTitle)
+            ?: if (isTmdbPseudoUrl) "" else guessTitleFromUrl(url)
+        var cleanTitle = if (rawTitle.isNotBlank()) cleanMovieTitle(rawTitle) else "Unknown"
 
         var year: Int? = Regex("""\b((?:19|20)\d{2})\b""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
             ?: doc?.selectFirst("span.Date, .Info .Date, a[href*='/release-year/']")?.text()?.let { txt ->
@@ -697,7 +621,7 @@ class YesMoviesProvider : MainAPI() {
             ?: doc?.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
 
         val tmdbId = when {
-            isTmdbPseudoUrl -> pseudoParts.getOrNull(2)?.toIntOrNull()
+            tmdbPseudo != null -> tmdbPseudo.second
             isTv -> Regex("""/serie/(\d+)""").find(url)?.groupValues?.get(1)?.toIntOrNull()
             else -> Regex("""-W(\d+)Zx""").find(url)?.groupValues?.get(1)?.toIntOrNull()
         } ?: Regex("""data-tmdb=["'](\d+)["']""").find(html)?.groupValues?.get(1)?.toIntOrNull()
@@ -731,38 +655,47 @@ class YesMoviesProvider : MainAPI() {
 
                 if (isTv) {
                     val episodes = mutableListOf<Episode>()
-                    val seasonCount = tmdbTree.get("number_of_seasons")?.asInt() ?: 1
-                    val basePlayUrl = if (isTmdbPseudoUrl) url else "${url.trimEnd('/')}/play/#video-player"
+                    val seasonCount = (tmdbTree.get("number_of_seasons")?.asInt() ?: 1).coerceIn(1, 50)
+                    val basePlayUrl = if (isTmdbPseudoUrl) "" else "${url.trimEnd('/')}/play/#video-player"
 
-                    for (s in 1..seasonCount) {
-                        try {
-                            val sTree = fetchTmdbJson("/tv/$tmdbId/season/$s?api_key=$tmdbApiKey") ?: continue
-                            val epList = sTree.get("episodes") ?: continue
+                    val seasonPool: ExecutorService = Executors.newFixedThreadPool(minOf(seasonCount, 5))
+                    val seasonTrees: List<Pair<Int, com.fasterxml.jackson.databind.JsonNode?>> = try {
+                        val futures = (1..seasonCount).map { s ->
+                            s to seasonPool.submit(Callable {
+                                fetchTmdbJsonSync("/tv/$tmdbId/season/$s?api_key=$tmdbApiKey")
+                            })
+                        }
+                        futures.map { (s, f) ->
+                            s to runCatching { f.get(7_000L, TimeUnit.MILLISECONDS) }.getOrNull()
+                        }
+                    } finally {
+                        seasonPool.shutdownNow()
+                    }
 
-                            epList.forEach { epNode ->
-                                val epNum = epNode.get("episode_number")?.asInt() ?: 1
-                                val epName = epNode.get("name")?.asText() ?: "Tập $epNum"
-                                val pData = PlayData(
-                                    playUrl = basePlayUrl,
-                                    tmdbId = tmdbId,
-                                    imdbId = imdbId,
-                                    type = "tv",
-                                    season = s,
-                                    episode = epNum,
-                                    title = epName,
-                                    showTitle = cleanTitle,
-                                    year = year
-                                )
+                    for ((s, sTree) in seasonTrees) {
+                        val epList = sTree?.get("episodes") ?: continue
+                        epList.forEach { epNode ->
+                            val epNum = epNode.get("episode_number")?.asInt() ?: 1
+                            val epName = epNode.get("name")?.asText() ?: "Tập $epNum"
+                            val pData = PlayData(
+                                playUrl = basePlayUrl,
+                                tmdbId = tmdbId,
+                                imdbId = imdbId,
+                                type = "tv",
+                                season = s,
+                                episode = epNum,
+                                title = epName,
+                                showTitle = cleanTitle,
+                                year = year
+                            )
 
-                                episodes.add(
-                                    newEpisode(mapper.writeValueAsString(pData)) {
-                                        this.name = epName
-                                        this.season = s
-                                        this.episode = epNum
-                                    }
-                                )
-                            }
-                        } catch (_: Exception) {
+                            episodes.add(
+                                newEpisode(mapper.writeValueAsString(pData)) {
+                                    this.name = epName
+                                    this.season = s
+                                    this.episode = epNum
+                                }
+                            )
                         }
                     }
 
@@ -796,7 +729,11 @@ class YesMoviesProvider : MainAPI() {
             }
         }
 
-        val fallbackBasePlay = if (isTmdbPseudoUrl || url.endsWith("/play/")) url else "${url.trimEnd('/')}/play/#video-player"
+        val fallbackBasePlay = when {
+            isTmdbPseudoUrl -> ""
+            url.endsWith("/play/") -> url
+            else -> "${url.trimEnd('/')}/play/#video-player"
+        }
         if (isTv) {
             val fallbackData = PlayData(
                 playUrl = fallbackBasePlay,
@@ -840,16 +777,29 @@ class YesMoviesProvider : MainAPI() {
         }
     }
 
-    private suspend fun fetchTmdbJson(pathWithQuery: String): com.fasterxml.jackson.databind.JsonNode? {
+    private fun fetchTmdbJsonSync(pathWithQuery: String): com.fasterxml.jackson.databind.JsonNode? {
         for (host in tmdbHosts) {
             try {
-                val txt = app.get("$host$pathWithQuery").text
-                val node = mapper.readTree(txt)
-                if (!node.has("status_code")) return node
+                val req = Request.Builder()
+                    .url("$host$pathWithQuery")
+                    .header("User-Agent", userAgent)
+                    .header("Accept", "application/json")
+                    .build()
+                fastClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) continue
+                    val txt = resp.body?.string().orEmpty()
+                    if (txt.isBlank()) continue
+                    val node = mapper.readTree(txt)
+                    if (!node.has("status_code")) return node
+                }
             } catch (_: Exception) {
             }
         }
         return null
+    }
+
+    private suspend fun fetchTmdbJson(pathWithQuery: String): com.fasterxml.jackson.databind.JsonNode? {
+        return fetchTmdbJsonSync(pathWithQuery)
     }
 
     // ==========================================
@@ -890,6 +840,11 @@ class YesMoviesProvider : MainAPI() {
         }
 
         val cached = tmdbId?.let { metaCache[it] }
+        parseTmdbPseudoUrl(playUrl)?.let { (pseudoType, pseudoId) ->
+            if (tmdbId == null || tmdbId <= 0) tmdbId = pseudoId
+            isTv = (pseudoType == "tv")
+            playUrl = ""
+        }
         if (imdbId.isNullOrBlank()) imdbId = cached?.imdbId
         if (showTitle.isBlank()) showTitle = cached?.title.orEmpty()
         if (year == null) year = cached?.year
@@ -927,14 +882,20 @@ class YesMoviesProvider : MainAPI() {
             // BƯỚC 1: TRÍCH XUẤT TĨNH TỪ YESMOVIES PLAY PAGE + EMBED IFRAMES
             // ----------------------------------------------------
             val cleanPlayPageUrl = playUrl.substringBefore("#")
-            if (cleanPlayPageUrl.startsWith("http") && System.currentTimeMillis() >= cfBlockedUntilMs) {
+            if (cleanPlayPageUrl.startsWith("http") &&
+                parseTmdbPseudoUrl(cleanPlayPageUrl) == null &&
+                System.currentTimeMillis() >= cfBlockedUntilMs
+            ) {
                 try {
-                    val playHtml = app.get(
-                        cleanPlayPageUrl,
-                        headers = mapOf("User-Agent" to userAgent, "Referer" to "$mainUrl/"),
-                        interceptor = cfKiller
-                    ).text
-                    if (!isCloudflareChallenge(playHtml)) {
+                    val req = Request.Builder()
+                        .url(cleanPlayPageUrl)
+                        .header("User-Agent", userAgent)
+                        .header("Referer", "$mainUrl/")
+                        .build()
+                    val playHtml = fastClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                    }
+                    if (playHtml.isNotBlank() && !isCloudflareChallenge(playHtml)) {
                         extractSubtitlesFromHtml(cleanPlayPageUrl, playHtml, webSubs)
 
                         val staticSources = collectStaticVideoSources(cleanPlayPageUrl, playHtml)
@@ -1105,12 +1066,28 @@ class YesMoviesProvider : MainAPI() {
             if (!foundStream) {
                 val targetsToSniff = ArrayList<String>()
                 embedTargets.firstOrNull()?.let { targetsToSniff.add(it) }
-                if (cleanPlayPageUrl.isNotBlank() && !targetsToSniff.contains(cleanPlayPageUrl)) {
+                if (tmdbId != null && tmdbId > 0) {
+                    val nontongoSniff = if (isTv) {
+                        "https://nontongo.win/01aus/player.php?id=$tmdbId&type=tv&season=$season&episode=$episode&autoplay=true"
+                    } else {
+                        "https://nontongo.win/01aus/player.php?id=$tmdbId&type=movie&autoplay=true"
+                    }
+                    targetsToSniff.add(nontongoSniff)
+                }
+                if (cleanPlayPageUrl.isNotBlank() &&
+                    parseTmdbPseudoUrl(cleanPlayPageUrl) == null &&
+                    System.currentTimeMillis() >= cfBlockedUntilMs &&
+                    !targetsToSniff.contains(cleanPlayPageUrl)
+                ) {
                     targetsToSniff.add(cleanPlayPageUrl)
                 }
 
                 for (target in targetsToSniff) {
-                    val ref = if (target == cleanPlayPageUrl) "$mainUrl/" else cleanPlayPageUrl
+                    val ref = when {
+                        target.contains("nontongo.win", true) -> "https://nontongo.win/"
+                        target == cleanPlayPageUrl -> "$mainUrl/"
+                        else -> cleanPlayPageUrl.ifBlank { "$mainUrl/" }
+                    }
                     val seen = mutableListOf<String>()
                     val sniffResults = sniffStream(target, ref, userAgent, seen)
                     if (sniffResults.isNotEmpty()) {
