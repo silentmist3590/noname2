@@ -5,10 +5,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
 import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
@@ -28,7 +24,12 @@ import kotlin.coroutines.suspendCoroutine
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.Collections
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 
 // =====================================================================================
 // CẤU HÌNH
@@ -432,23 +433,23 @@ class VidsrctoProvider : MainAPI() {
         data: String, isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean = coroutineScope {
+    ): Boolean {
         ClipboardLogger.reset()
         ClipboardLogger.logAndCopy("LoadLinks", "Data: $data")
 
-        val ref = parseRef(data) ?: return@coroutineScope false
+        val ref = parseRef(data) ?: return false
         val type = ref.type
         val tmdbId = ref.id
 
         if (type == "tv" && (ref.season == null || ref.episode == null)) {
             ClipboardLogger.logAndCopy("Error", "Thiếu season/episode")
-            return@coroutineScope false
+            return false
         }
 
         val cachedMeta = metaCache[tmdbId]
-        val subJob = async(Dispatchers.IO) {
-            val entries = mutableListOf<SubtitleFetcher.SubEntry>()
-            try {
+        val subPool: ExecutorService = Executors.newSingleThreadExecutor()
+        val subFuture: Future<List<SubtitleFetcher.SubEntry>> = subPool.submit(
+            Callable<List<SubtitleFetcher.SubEntry>> {
                 SubtitleFetcher.fetch(
                     SubtitleFetcher.Query(
                         imdbId = cachedMeta?.imdbId,
@@ -459,15 +460,9 @@ class VidsrctoProvider : MainAPI() {
                         episode = if (type == "tv") ref.episode else null,
                         isSeries = (type == "tv")
                     )
-                ) { entry ->
-                    entries.add(entry)
-                }
-            } catch (e: Exception) {
-                if (e is java.util.concurrent.CancellationException) throw e
-                ClipboardLogger.log("Subs", "Fetch error: ${e.message}")
+                )
             }
-            entries.toList()
-        }
+        )
 
         ApiServices.sendTraktScrobble("start", type, tmdbId, 0f, ref.season, ref.episode)
 
@@ -552,14 +547,13 @@ class VidsrctoProvider : MainAPI() {
             )
 
             if (result == null) {
-                subJob.cancel()
                 ClipboardLogger.logAndCopy("Error", "WebView không bắt được m3u8")
-                return@coroutineScope false
+                return false
             }
 
             webSubs.addAll(result.subs)
-            val extSubs = withTimeoutOrNull(5_000L) { subJob.await() } ?: emptyList()
-            if (subJob.isActive) subJob.cancel()
+            val extSubs: List<SubtitleFetcher.SubEntry> =
+                runCatching { subFuture.get(4_500L, TimeUnit.MILLISECONDS) }.getOrNull() ?: emptyList()
 
             val seenSubUrls = HashSet<String>()
             var subCount = 0
@@ -612,7 +606,7 @@ class VidsrctoProvider : MainAPI() {
 
             callback.invoke(
                 newExtractorLink(
-                    source = this@VidsrctoProvider.name,
+                    source = this.name,
                     name = "Vidsrcto",
                     url = finalUrl,
                     type = ExtractorLinkType.M3U8
@@ -628,13 +622,15 @@ class VidsrctoProvider : MainAPI() {
                     )
                 }
             )
-            return@coroutineScope true
+            return true
 
         } catch (e: Exception) {
-            subJob.cancel()
             if (e is java.util.concurrent.CancellationException) throw e
             ClipboardLogger.logAndCopy("Exception", "${e.message}\n${e.stackTraceToString().take(1500)}")
-            return@coroutineScope false
+            return false
+        } finally {
+            subFuture.cancel(true)
+            subPool.shutdownNow()
         }
     }
 }
