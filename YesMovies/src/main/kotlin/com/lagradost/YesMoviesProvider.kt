@@ -2,12 +2,14 @@ package com.lagradost
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -25,8 +27,17 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.jsoup.nodes.Element
 import java.io.ByteArrayInputStream
+import java.util.Collections
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
@@ -39,13 +50,27 @@ class YesMoviesProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     private val userAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 
     private val mapper = jacksonObjectMapper()
 
-    // TMDB Hosts dự phòng chống chặn DNS ::1
-    private val tmdbBase = "https://api.tmdb.org/3"
+    // TMDB Hosts dự phòng chống chặn DNS
+    private val tmdbHosts = listOf(
+        "https://tmdb-proxy.silentmist3590.workers.dev/3",
+        "https://api.tmdb.org/3"
+    )
     private val tmdbApiKey = "8476a7ab80ad76f0936744df0430e67c"
+
+    private val metaCache = ConcurrentHashMap<Int, CachedMeta>()
+
+    private val probeClient: OkHttpClient by lazy {
+        app.baseClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(7, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
 
     override val mainPage = mainPageOf(
         "featured-movies" to "Featured Movies",
@@ -64,14 +89,70 @@ class YesMoviesProvider : MainAPI() {
         @JsonProperty("type") val type: String, // "movie" hoặc "tv"
         @JsonProperty("season") val season: Int? = null,
         @JsonProperty("episode") val episode: Int? = null,
-        @JsonProperty("title") val title: String? = null
+        @JsonProperty("title") val title: String? = null,
+        @JsonProperty("showTitle") val showTitle: String? = null,
+        @JsonProperty("year") val year: Int? = null
+    )
+
+    private data class CachedMeta(
+        val imdbId: String?,
+        val title: String?,
+        val year: Int?
+    )
+
+    private data class StaticSource(
+        val url: String,
+        val label: String,
+        val referer: String,
+        val qualityHint: Int,
+        val forceM3u8: Boolean = false
+    )
+
+    private data class StreamCandidate(
+        val url: String,
+        val referer: String,
+        val label: String,
+        val qualityHint: Int,
+        val isM3u8Hint: Boolean,
+        val isMp4Hint: Boolean
+    )
+
+    private data class ProbedStream(
+        val candidate: StreamCandidate,
+        val isAlive: Boolean,
+        val isHls: Boolean,
+        val isMasterPlaylist: Boolean
+    )
+
+    private data class SniffResult(
+        val url: String,
+        val referer: String,
+        val origin: String,
+        val ua: String,
+        val cookie: String,
+        val subs: List<Pair<String, String>> = emptyList()
+    )
+
+    private val adHosts = listOf(
+        "talcoseliukiu.com", "createlouisville.org", "ay267.com", "pyppo.com",
+        "dtscout.com", "histats.com", "llvpn.com", "popads.net",
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "onclickads.net", "propellerads.com", "popcash.net",
+        "adsterra.com", "adcash.com", "rapidadexchange.com", "youradexchange.com",
+        "adexchangerapid.com", "googletagmanager.com", "googletagservices.com",
+        "bufingarribes.com", "meatusbyway.cfd", "churromisos.com"
     )
 
     // ==========================================
-    // KHỐI BẮT LINK SNIFFSTREAM VỚI WEBVIEW ẨN
+    // KHỐI BẮT LINK SNIFFSTREAM VỚI WEBVIEW ẨN (ĐA CHẤT LƯỢNG + FULL HEADERS + SUBS)
     // ==========================================
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun sniffStream(pageUrl: String, referer: String, ua: String, seen: MutableList<String>): String? {
+    private suspend fun sniffStream(
+        pageUrl: String,
+        initialReferer: String,
+        ua: String,
+        seen: MutableList<String>
+    ): List<SniffResult> {
         return suspendCoroutine { cont ->
             val handler = Handler(Looper.getMainLooper())
             handler.post {
@@ -80,27 +161,51 @@ class YesMoviesProvider : MainAPI() {
                 val ctx: Context? = act ?: appCtx
                 if (ctx == null) {
                     ClipboardLogger.logAndCopy("Sniff", "Không có Context để tạo WebView")
-                    cont.resume(null)
-                } else try {
+                    cont.resume(emptyList())
+                    return@post
+                }
+                try {
                     val w = 1080
                     val h = 1920
                     val wv = WebView(ctx)
                     var finished = false
-                    fun finish(res: String?) {
+                    var lastPlayerUrl = initialReferer
+                    var finishScheduled = false
+
+                    val capturedStreams = Collections.synchronizedList(mutableListOf<SniffResult>())
+                    val seenStreamUrls = Collections.synchronizedSet(mutableSetOf<String>())
+                    val foundSubs = Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+                    val seenSubUrls = Collections.synchronizedSet(mutableSetOf<String>())
+
+                    try {
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(true)
+                        cm.setAcceptThirdPartyCookies(wv, true)
+                    } catch (_: Throwable) {
+                    }
+
+                    fun finishNow() {
                         if (finished) return
                         finished = true
                         handler.removeCallbacksAndMessages(null)
+                        val out = synchronized(capturedStreams) {
+                            val subsSnap = synchronized(foundSubs) { foundSubs.toList() }
+                            capturedStreams.map { it.copy(subs = subsSnap) }
+                        }
                         try {
                             wv.stopLoading()
                             (wv.parent as? ViewGroup)?.removeView(wv)
                             wv.destroy()
                         } catch (_: Exception) {
                         }
-                        cont.resume(res)
+                        cont.resume(out)
                     }
 
-                    val streamRegex = Regex("""\.m3u8|\.mpd|master\.txt|\.mp4\?|svsoapp\.nontongo\.win|/bl/""", RegexOption.IGNORE_CASE)
-                    val adDomainsRegex = Regex("""talcoseliukiu\.com|createlouisville\.org|ay267\.com|pyppo\.com|dtscout\.com|histats\.com|llvpn\.com|popads\.net""", RegexOption.IGNORE_CASE)
+                    val streamRegex = Regex(
+                        """\.m3u8|\.mpd|master\.txt|\.mp4(\?|$|#)|svsoapp\.nontongo\.win|/bl/|/hls2/""",
+                        RegexOption.IGNORE_CASE
+                    )
+                    val subUrlRegex = Regex("""\.(vtt|srt)(\?|$|#)""", RegexOption.IGNORE_CASE)
                     val junkRegex = Regex("""\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf)(\?|$)""", RegexOption.IGNORE_CASE)
 
                     wv.settings.apply {
@@ -113,18 +218,22 @@ class YesMoviesProvider : MainAPI() {
                         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     }
 
-                    // Chặn popup quảng cáo mở cửa sổ mới
                     wv.webChromeClient = object : WebChromeClient() {
-                        override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean = false
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: android.os.Message?
+                        ): Boolean = false
                     }
 
-                    // Vô hiệu hóa popup và tự động click vào video/player
-                    val fakePopup = "try{window.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}"
+                    val fakePopup =
+                        "try{window.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}"
                     val clickJs = "(function(){" +
                         "try{document.querySelectorAll('iframe:not(#my-video):not(#playerFrame),div[style*=\"z-index: 999999\"]').forEach(function(e){e.remove();});}catch(e){}" +
                         "function fire(el){if(!el)return;try{el.click();}catch(e){}}" +
-                        "fire(document.querySelector('.vjs-big-play-button'));" +
-                        "fire(document.querySelector('.play-btn,#playBtn'));" +
+                        "fire(document.getElementById('bigPlay'));" +
+                        "fire(document.querySelector('.jw-icon-display,.jw-display-icon-container,.jw-bigplay,[aria-label=Play],button[aria-label=Play],.vjs-big-play-button,.play-btn,#playBtn'));" +
                         "fire(document.getElementById('my-video'));" +
                         "var v=document.querySelector('video');if(v){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){});}" +
                         "})();"
@@ -143,36 +252,82 @@ class YesMoviesProvider : MainAPI() {
                             d.recycle(); u.recycle()
                         } catch (_: Exception) {
                         }
-                        if (taps < 20) handler.postDelayed({ tap() }, 1500)
+                        if (taps < 22) handler.postDelayed({ tap() }, 1500)
                     }
 
                     wv.webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            if (url != null && adHosts.none { url.contains(it, ignoreCase = true) }) {
+                                lastPlayerUrl = url
+                            }
+                        }
+
                         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                             val u = request?.url?.toString() ?: return null
-
-                            // Chặn đứng các request quảng cáo
-                            if (adDomainsRegex.containsMatchIn(u)) {
+                            if (adHosts.any { u.contains(it, ignoreCase = true) }) {
                                 return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                             }
 
-                            if (!junkRegex.containsMatchIn(u) && seen.size < 80) seen.add(u.take(220))
+                            val reqHeaders = request.requestHeaders ?: emptyMap()
+                            if (!junkRegex.containsMatchIn(u) && seen.size < 100) {
+                                val refLog = reqHeaders["Referer"] ?: reqHeaders["referer"] ?: ""
+                                seen.add("${u.take(200)} | Ref=${refLog.take(60)}")
+                            }
 
-                            // Bắt link stream video
-                            if (streamRegex.containsMatchIn(u) && !u.contains("loading.gif")) {
-                                handler.post { finish(u) }
+                            if (subUrlRegex.containsMatchIn(u) && !u.contains("loading.", ignoreCase = true)) {
+                                if (seenSubUrls.add(u)) {
+                                    foundSubs.add(guessWebSubLabel(u) to u)
+                                }
+                            }
+
+                            if (streamRegex.containsMatchIn(u) &&
+                                !u.contains("loading.gif", ignoreCase = true) &&
+                                !u.contains("/embed/iframe_player/", ignoreCase = true)
+                            ) {
+                                if (seenStreamUrls.add(u)) {
+                                    val ref = reqHeaders["Referer"] ?: reqHeaders["referer"]
+                                        ?: lastPlayerUrl.ifBlank { initialReferer }
+                                    val origin = reqHeaders["Origin"] ?: reqHeaders["origin"]
+                                        ?: extractOrigin(ref)
+                                    val reqUa = reqHeaders["User-Agent"] ?: reqHeaders["user-agent"] ?: ua
+                                    val cookie = (reqHeaders["Cookie"] ?: reqHeaders["cookie"]).orEmpty().ifBlank {
+                                        try {
+                                            val cm = CookieManager.getInstance()
+                                            cm.getCookie(u).orEmpty().ifBlank { cm.getCookie(ref).orEmpty() }
+                                        } catch (_: Throwable) {
+                                            ""
+                                        }
+                                    }
+                                    capturedStreams.add(SniffResult(u, ref, origin, reqUa, cookie))
+                                    ClipboardLogger.log(
+                                        "Sniff HIT",
+                                        "URL: ${u.take(220)} | Ref: $ref | Origin: $origin | CookieLen: ${cookie.length}"
+                                    )
+                                    val isMaster = u.contains("master.", ignoreCase = true) || u.contains("playlist.m3u8", ignoreCase = true)
+                                    if (isMaster) {
+                                        handler.post { finishNow() }
+                                    } else if (!finishScheduled) {
+                                        finishScheduled = true
+                                        // Chờ thêm 1.2s để gom các chất lượng khác hoặc master.m3u8 nếu có
+                                        handler.postDelayed({ finishNow() }, 1200L)
+                                    }
+                                }
                             }
                             return null
                         }
 
                         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                             val u = request?.url?.toString() ?: return false
-                            if (adDomainsRegex.containsMatchIn(u) || u.startsWith("intent://") || u.contains("/register")) {
-                                seen.add("BLOCKED AD: " + u.take(160))
+                            val isAd = adHosts.any { u.contains(it, ignoreCase = true) } ||
+                                u.startsWith("intent://") ||
+                                u.startsWith("market://") ||
+                                u.contains("/register")
+                            if (isAd) {
+                                seen.add("BLOCKED AD: ${u.take(160)}")
                                 return true
                             }
-                            val ok = u.contains("yesmovies.press") || u.contains("vidplayz") || u.contains("nontongo")
-                            if (!ok) seen.add("BLOCKED NAV: " + u.take(160))
-                            return !ok
+                            seen.add("NAV: ${u.take(160)}")
+                            return false
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
@@ -180,19 +335,21 @@ class YesMoviesProvider : MainAPI() {
                         }
                     }
 
-                    // Gắn vào Activity để WebView nhận dispatch touch
-                    wv.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+                    wv.measure(
+                        View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
+                    )
                     wv.layout(0, 0, w, h)
                     wv.translationX = -4000f
                     try {
                         act?.addContentView(wv, ViewGroup.LayoutParams(w, h))
                     } catch (_: Exception) {
                     }
-                    handler.postDelayed({ finish(null) }, 30_000L)
-                    wv.loadUrl(pageUrl, mapOf("Referer" to referer))
+                    handler.postDelayed({ finishNow() }, 35_000L)
+                    wv.loadUrl(pageUrl, mapOf("Referer" to initialReferer))
                 } catch (e: Exception) {
                     ClipboardLogger.logAndCopy("Sniff Exception", e.stackTraceToString().take(800))
-                    cont.resume(null)
+                    cont.resume(emptyList())
                 }
             }
         }
@@ -215,7 +372,9 @@ class YesMoviesProvider : MainAPI() {
     private fun Element.toSearchResult(): SearchResponse? {
         val aTag = this.selectFirst("a") ?: return null
         val href = fixUrlNull(aTag.attr("href")) ?: return null
-        val title = this.selectFirst("h2.Title, .Title, a.Title")?.text()?.trim() ?: aTag.attr("title").ifEmpty { null } ?: return null
+        val title = this.selectFirst("h2.Title, .Title, a.Title")?.text()?.trim()
+            ?: aTag.attr("title").ifEmpty { null }
+            ?: return null
         val poster = fixUrlNull(this.selectFirst("img")?.let { img ->
             img.attr("data-src").ifEmpty { img.attr("src") }
         })
@@ -246,96 +405,180 @@ class YesMoviesProvider : MainAPI() {
     // TẢI CHI TIẾT PHIM & TẬP PHIM (load)
     // ==========================================
     override suspend fun load(url: String): LoadResponse {
-        val doc = app.get(url, headers = mapOf("User-Agent" to userAgent)).document
-        val title = doc.selectFirst("h1.Title, h1 a, meta[property=og:title]")?.text()?.trim() ?: "Unknown"
+        val res = app.get(url, headers = mapOf("User-Agent" to userAgent))
+        val doc = res.document
+        val html = res.text
+
+        val rawTitle = doc.selectFirst("h1.Title, h1 a")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+            ?: "Unknown"
+        var cleanTitle = cleanMovieTitle(rawTitle)
+
+        var year: Int? = Regex("""\b((?:19|20)\d{2})\b""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
+            ?: doc.selectFirst("span.Date, .Info .Date, a[href*='/release-year/']")?.text()?.let { txt ->
+                Regex("""\b((?:19|20)\d{2})\b""").find(txt)?.groupValues?.get(1)?.toIntOrNull()
+            }
+
         val poster = fixUrlNull(doc.selectFirst("meta[property=og:image], div.Image img")?.let {
             it.attr("content").ifEmpty { it.attr("data-src").ifEmpty { it.attr("src") } }
         })
-        val plot = doc.selectFirst("div.Description p, meta[property=og:description]")?.text()?.trim()
+        val plot = doc.selectFirst("div.Description p")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
 
         val isTv = url.contains("/serie/")
 
-        // Trích xuất TMDB ID từ URL:
-        // Movie: /movie/the-dark-knight-2008-W155Zx/ -> 155
-        // Series: /serie/1877/phineas-and-ferb/ -> 1877
         val tmdbId = if (isTv) {
             Regex("""/serie/(\d+)""").find(url)?.groupValues?.get(1)?.toIntOrNull()
         } else {
             Regex("""-W(\d+)Zx""").find(url)?.groupValues?.get(1)?.toIntOrNull()
+        } ?: Regex("""data-tmdb=["'](\d+)["']""").find(html)?.groupValues?.get(1)?.toIntOrNull()
+
+        var imdbId: String? = Regex("""imdb\.com/title/(tt\d+)""").find(html)?.groupValues?.get(1)
+
+        if (tmdbId != null && tmdbId > 0) {
+            val kind = if (isTv) "tv" else "movie"
+            val tmdbTree = fetchTmdbJson("/$kind/$tmdbId?api_key=$tmdbApiKey&append_to_response=external_ids")
+            if (tmdbTree != null) {
+                val tmdbTitle = tmdbTree.get("title")?.asText()?.takeIf { it.isNotBlank() }
+                    ?: tmdbTree.get("name")?.asText()?.takeIf { it.isNotBlank() }
+                if (!tmdbTitle.isNullOrBlank()) cleanTitle = tmdbTitle
+                if (year == null) {
+                    val dateStr = tmdbTree.get("release_date")?.asText()
+                        ?: tmdbTree.get("first_air_date")?.asText()
+                        ?: ""
+                    year = dateStr.take(4).toIntOrNull()
+                }
+                if (imdbId.isNullOrBlank()) {
+                    imdbId = tmdbTree.get("imdb_id")?.asText()?.takeIf { it.startsWith("tt") }
+                        ?: tmdbTree.get("external_ids")?.get("imdb_id")?.asText()?.takeIf { it.startsWith("tt") }
+                }
+                metaCache[tmdbId] = CachedMeta(imdbId, cleanTitle, year)
+
+                if (isTv) {
+                    val episodes = mutableListOf<Episode>()
+                    val seasonCount = tmdbTree.get("number_of_seasons")?.asInt() ?: 1
+
+                    for (s in 1..seasonCount) {
+                        try {
+                            val sTree = fetchTmdbJson("/tv/$tmdbId/season/$s?api_key=$tmdbApiKey") ?: continue
+                            val epList = sTree.get("episodes") ?: continue
+
+                            epList.forEach { epNode ->
+                                val epNum = epNode.get("episode_number")?.asInt() ?: 1
+                                val epName = epNode.get("name")?.asText() ?: "Tập $epNum"
+                                val playUrl = "${url.trimEnd('/')}/play/#video-player"
+                                val pData = PlayData(
+                                    playUrl = playUrl,
+                                    tmdbId = tmdbId,
+                                    imdbId = imdbId,
+                                    type = "tv",
+                                    season = s,
+                                    episode = epNum,
+                                    title = epName,
+                                    showTitle = cleanTitle,
+                                    year = year
+                                )
+
+                                episodes.add(
+                                    newEpisode(mapper.writeValueAsString(pData)) {
+                                        this.name = epName
+                                        this.season = s
+                                        this.episode = epNum
+                                    }
+                                )
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    if (episodes.isEmpty()) {
+                        val fallbackData = PlayData(
+                            playUrl = "${url.trimEnd('/')}/play/#video-player",
+                            tmdbId = tmdbId,
+                            imdbId = imdbId,
+                            type = "tv",
+                            season = 1,
+                            episode = 1,
+                            title = "Tập 1",
+                            showTitle = cleanTitle,
+                            year = year
+                        )
+                        episodes.add(
+                            newEpisode(mapper.writeValueAsString(fallbackData)) {
+                                this.name = "Tập 1"
+                                this.season = 1
+                                this.episode = 1
+                            }
+                        )
+                    }
+
+                    return newTvSeriesLoadResponse(cleanTitle, url, TvType.TvSeries, episodes) {
+                        this.posterUrl = poster
+                        this.plot = plot
+                        this.year = year
+                    }
+                }
+            }
         }
 
         if (isTv) {
-            val episodes = mutableListOf<Episode>()
-            val seriesId = tmdbId ?: 0
-
-            // Lấy danh sách mùa từ trang TMDB hoặc các options trên YesMovies
-            if (seriesId > 0) {
-                try {
-                    val tmdbJson = app.get("$tmdbBase/tv/$seriesId?api_key=$tmdbApiKey").text
-                    val tree = mapper.readTree(tmdbJson)
-                    val seasonCount = tree.get("number_of_seasons")?.asInt() ?: 1
-
-                    for (s in 1..seasonCount) {
-                        val sUrl = "$tmdbBase/tv/$seriesId/season/$s?api_key=$tmdbApiKey"
-                        val sJson = app.get(sUrl).text
-                        val epList = mapper.readTree(sJson).get("episodes")
-
-                        epList?.forEach { epNode ->
-                            val epNum = epNode.get("episode_number")?.asInt() ?: 1
-                            val epName = epNode.get("name")?.asText() ?: "Tập $epNum"
-                            val playUrl = "$url/play/#video-player"
-                            val pData = PlayData(
-                                playUrl = playUrl,
-                                tmdbId = seriesId,
-                                type = "tv",
-                                season = s,
-                                episode = epNum,
-                                title = epName
-                            )
-
-                            // Sử dụng newEpisode chuẩn của CloudStream v4.5.2
-                            episodes.add(
-                                newEpisode(mapper.writeValueAsString(pData)) {
-                                    this.name = epName
-                                    this.season = s
-                                    this.episode = epNum
-                                }
-                            )
-                        }
-                    }
-                } catch (_: Exception) {
+            val fallbackData = PlayData(
+                playUrl = "${url.trimEnd('/')}/play/#video-player",
+                tmdbId = tmdbId,
+                imdbId = imdbId,
+                type = "tv",
+                season = 1,
+                episode = 1,
+                title = "Tập 1",
+                showTitle = cleanTitle,
+                year = year
+            )
+            val fallbackEpisodes = listOf(
+                newEpisode(mapper.writeValueAsString(fallbackData)) {
+                    this.name = "Tập 1"
+                    this.season = 1
+                    this.episode = 1
                 }
-            }
-
-            // Fallback nếu không lấy được từ TMDB
-            if (episodes.isEmpty()) {
-                val fallbackData = PlayData(playUrl = "$url/play/#video-player", tmdbId = tmdbId, type = "tv", season = 1, episode = 1)
-                episodes.add(
-                    newEpisode(mapper.writeValueAsString(fallbackData)) {
-                        this.name = "Tập 1"
-                        this.season = 1
-                        this.episode = 1
-                    }
-                )
-            }
-
-            return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+            )
+            return newTvSeriesLoadResponse(cleanTitle, url, TvType.TvSeries, fallbackEpisodes) {
                 this.posterUrl = poster
                 this.plot = plot
+                this.year = year
             }
-        } else {
-            val playUrl = if (url.endsWith("/play/")) url else "${url.trimEnd('/')}/play/#video-player"
-            val pData = PlayData(playUrl = playUrl, tmdbId = tmdbId, type = "movie")
+        }
 
-            return newMovieLoadResponse(title, url, TvType.Movie, mapper.writeValueAsString(pData)) {
-                this.posterUrl = poster
-                this.plot = plot
-            }
+        val playUrl = if (url.endsWith("/play/")) url else "${url.trimEnd('/')}/play/#video-player"
+        val pData = PlayData(
+            playUrl = playUrl,
+            tmdbId = tmdbId,
+            imdbId = imdbId,
+            type = "movie",
+            title = cleanTitle,
+            showTitle = cleanTitle,
+            year = year
+        )
+
+        return newMovieLoadResponse(cleanTitle, url, TvType.Movie, mapper.writeValueAsString(pData)) {
+            this.posterUrl = poster
+            this.plot = plot
+            this.year = year
         }
     }
 
+    private suspend fun fetchTmdbJson(pathWithQuery: String): com.fasterxml.jackson.databind.JsonNode? {
+        for (host in tmdbHosts) {
+            try {
+                val txt = app.get("$host$pathWithQuery").text
+                val node = mapper.readTree(txt)
+                if (!node.has("status_code")) return node
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
     // ==========================================
-    // TRÍCH XUẤT NGUỒN PHÁT (loadLinks)
+    // TRÍCH XUẤT NGUỒN PHÁT & PHỤ ĐỀ (loadLinks)
     // ==========================================
     override suspend fun loadLinks(
         data: String,
@@ -345,9 +588,12 @@ class YesMoviesProvider : MainAPI() {
     ): Boolean {
         var playUrl = ""
         var tmdbId: Int? = null
+        var imdbId: String? = null
         var isTv = false
         var season = 1
         var episode = 1
+        var showTitle = ""
+        var year: Int? = null
 
         if (data.startsWith("http://") || data.startsWith("https://")) {
             playUrl = data
@@ -356,156 +602,683 @@ class YesMoviesProvider : MainAPI() {
                 val p = mapper.readValue<PlayData>(data)
                 playUrl = p.playUrl
                 tmdbId = p.tmdbId
+                imdbId = p.imdbId
                 isTv = p.type == "tv"
                 season = p.season ?: 1
                 episode = p.episode ?: 1
+                showTitle = p.showTitle?.takeIf { it.isNotBlank() }
+                    ?: if (!isTv) p.title?.takeIf { it.isNotBlank() }.orEmpty() else ""
+                year = p.year
             } catch (_: Exception) {
                 playUrl = data
             }
         }
 
-        ClipboardLogger.logAndCopy("YesMovies Load", "Bắt đầu trích xuất: $playUrl (TMDB=$tmdbId, TV=$isTv, S$season E$episode)")
-
-        var foundStream = false
-
-        // ----------------------------------------------------
-        // BƯỚC 1: TRÍCH XUẤT TĨNH TỪ YESMOVIES PLAY PAGE (<source src="...">)
-        // ----------------------------------------------------
-        try {
-            val playHtml = app.get(playUrl, headers = mapOf("User-Agent" to userAgent)).text
-            val sourceRegex = Regex("""<source[^>]+src=["']([^"']+)["'][^>]*label=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            val matches = sourceRegex.findAll(playHtml).toList()
-
-            for (m in matches) {
-                val src = m.groupValues[1]
-                val label = m.groupValues[2]
-                if (src.startsWith("http") && !src.contains("raw.githubusercontent.com")) {
-                    foundStream = true
-                    callback.invoke(
-                        newExtractorLink(
-                            source = name,
-                            name = "$name $label",
-                            url = src,
-                            type = ExtractorLinkType.VIDEO
-                        ) {
-                            this.referer = playUrl
-                            this.quality = if (label.contains("1080")) Qualities.P1080.value else if (label.contains("720")) Qualities.P720.value else Qualities.P480.value
-                        }
-                    )
-                }
-            }
-        } catch (e: Exception) {
-            ClipboardLogger.log("YesMovies Static Error", "${e.message}")
+        val cached = tmdbId?.let { metaCache[it] }
+        if (imdbId.isNullOrBlank()) imdbId = cached?.imdbId
+        if (showTitle.isBlank()) showTitle = cached?.title.orEmpty()
+        if (year == null) year = cached?.year
+        if (showTitle.isBlank()) {
+            showTitle = guessTitleFromUrl(playUrl)
         }
 
-        // ----------------------------------------------------
-        // BƯỚC 2: GỌI NGUỒN SERVER HD (Sử dụng TMDB ID để lấy link HLS 1080p + 30 phụ đề)
-        // ----------------------------------------------------
-        if (tmdbId != null && tmdbId > 0) {
-            val directUrls = mutableListOf<String>()
-            if (isTv) {
-                directUrls.add("https://nontongo.win/01aus/player.php?id=$tmdbId&type=tv&season=$season&episode=$episode&autoplay=true")
-            } else {
-                directUrls.add("https://nontongo.win/01aus/player.php?id=$tmdbId&type=movie&autoplay=true")
-            }
-
-            for (directUrl in directUrls) {
-                try {
-                    val pResponse = app.get(directUrl, referer = "https://nontongo.win/", headers = mapOf("User-Agent" to userAgent)).text
-                    extractSubtitles(pResponse, subtitleCallback)
-
-                    val streamMatches = Regex("""data-url=["']([^"']+)["']""").findAll(pResponse).map { it.groupValues[1] }.toList()
-                    for (mUrl in streamMatches) {
-                        val cleanUrl = mUrl.substringBefore("#").trim()
-                        if (cleanUrl.startsWith("http") && (cleanUrl.contains("svsoapp") || cleanUrl.contains("/bl/") || cleanUrl.contains(".m3u8"))) {
-                            foundStream = true
-                            emitStream(cleanUrl, directUrl, callback)
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-        }
-
-        // ----------------------------------------------------
-        // BƯỚC 3: DÙNG SNIFFSTREAM BẮT QUA WEBVIEW NẾU CHƯA CÓ STREAM
-        // ----------------------------------------------------
-        if (!foundStream) {
-            val seen = mutableListOf<String>()
-            val sniffedUrl = sniffStream(playUrl, mainUrl, userAgent, seen)
-            if (!sniffedUrl.isNullOrEmpty()) {
-                foundStream = true
-                val clean = sniffedUrl.substringBefore("#")
-                emitStream(clean, playUrl, callback)
-                ClipboardLogger.logAndCopy("YesMovies Sniff Success", "Bắt được stream qua WebView:\n$clean")
-            } else {
-                ClipboardLogger.logAndCopy(
-                    "YesMovies Failed",
-                    "Không bắt được stream.\nSeen URLs (${seen.size}):\n" + seen.takeLast(10).joinToString("\n")
-                )
-            }
-        }
-
-        return foundStream
-    }
-
-    private suspend fun emitStream(streamUrl: String, referer: String, callback: (ExtractorLink) -> Unit) {
-        val headers = mapOf(
-            "Referer" to referer,
-            "User-Agent" to userAgent
+        ClipboardLogger.logAndCopy(
+            "YesMovies Load",
+            "Bắt đầu trích xuất: $playUrl (TMDB=$tmdbId, IMDb=$imdbId, TV=$isTv, S$season E$episode, Title=$showTitle)"
         )
 
-        val m3u8Links = try {
-            M3u8Helper.generateM3u8(
-                source = name,
-                streamUrl = streamUrl,
-                referer = referer,
-                headers = headers
+        val subPool: ExecutorService = Executors.newSingleThreadExecutor()
+        val subFuture: Future<List<SubtitleFetcher.SubEntry>> = subPool.submit(Callable<List<SubtitleFetcher.SubEntry>> {
+            SubtitleFetcher.fetch(
+                SubtitleFetcher.Query(
+                    imdbId = imdbId,
+                    tmdbId = tmdbId?.takeIf { it > 0 }?.toString(),
+                    title = showTitle,
+                    year = year,
+                    season = if (isTv) season else null,
+                    episode = if (isTv) episode else null,
+                    isSeries = isTv
+                )
             )
-        } catch (_: Exception) {
-            emptyList()
-        }
+        })
 
-        if (m3u8Links.isNotEmpty()) {
-            ClipboardLogger.logAndCopy("YesMovies Multi-Qualities", "Bắt được ${m3u8Links.size} chất lượng stream (1080p, 720p, 480p...)")
-            m3u8Links.forEach(callback)
+        val webSubs = Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+        val seenStreamUrls = Collections.synchronizedSet(HashSet<String>())
+        val embedTargets = LinkedHashSet<String>()
+        var foundStream = false
+
+        try {
+            // ----------------------------------------------------
+            // BƯỚC 1: TRÍCH XUẤT TĨNH TỪ YESMOVIES PLAY PAGE + EMBED IFRAMES
+            // ----------------------------------------------------
+            val cleanPlayPageUrl = playUrl.substringBefore("#")
+            if (cleanPlayPageUrl.startsWith("http")) {
+                try {
+                    val playHtml = app.get(
+                        cleanPlayPageUrl,
+                        headers = mapOf("User-Agent" to userAgent, "Referer" to "$mainUrl/")
+                    ).text
+                    extractSubtitlesFromHtml(cleanPlayPageUrl, playHtml, webSubs)
+
+                    val staticSources = collectStaticVideoSources(cleanPlayPageUrl, playHtml)
+                    for (s in staticSources) {
+                        if (emitStream(
+                                streamUrl = s.url,
+                                referer = s.referer,
+                                callback = callback,
+                                seenStreamUrls = seenStreamUrls,
+                                labelHint = s.label,
+                                qualityHint = s.qualityHint,
+                                forceM3u8 = s.forceM3u8
+                            )
+                        ) {
+                            foundStream = true
+                        }
+                    }
+
+                    collectEmbedTargets(cleanPlayPageUrl, playHtml, embedTargets)
+                    for (embedUrl in embedTargets.take(2)) {
+                        try {
+                            val embedHtml = app.get(
+                                embedUrl,
+                                headers = mapOf("User-Agent" to userAgent, "Referer" to cleanPlayPageUrl)
+                            ).text
+                            extractSubtitlesFromHtml(embedUrl, embedHtml, webSubs)
+                            for (s in collectStaticVideoSources(embedUrl, embedHtml)) {
+                                if (emitStream(
+                                        streamUrl = s.url,
+                                        referer = s.referer,
+                                        callback = callback,
+                                        seenStreamUrls = seenStreamUrls,
+                                        labelHint = s.label,
+                                        qualityHint = s.qualityHint,
+                                        forceM3u8 = s.forceM3u8
+                                    )
+                                ) {
+                                    foundStream = true
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e is java.util.concurrent.CancellationException) throw e
+                    ClipboardLogger.log("YesMovies Static Error", "${e.message}")
+                }
+            }
+
+            // ----------------------------------------------------
+            // BƯỚC 2: TRÍCH XUẤT ĐA SERVER & ĐA CHẤT LƯỢNG TỪ PLAYER NỘI BỘ (TMDB ID)
+            // ----------------------------------------------------
+            if (tmdbId != null && tmdbId > 0) {
+                val directUrls = mutableListOf<String>()
+                if (isTv) {
+                    directUrls.add("https://nontongo.win/01aus/player.php?id=$tmdbId&type=tv&season=$season&episode=$episode&autoplay=true")
+                } else {
+                    directUrls.add("https://nontongo.win/01aus/player.php?id=$tmdbId&type=movie&autoplay=true")
+                }
+
+                val step2Candidates = ArrayList<StreamCandidate>()
+                val seenBackupPages = HashSet<String>()
+
+                for (directUrl in directUrls) {
+                    try {
+                        val pResponse = app.get(
+                            directUrl,
+                            referer = "https://nontongo.win/",
+                            headers = mapOf("User-Agent" to userAgent)
+                        ).text
+                        extractSubtitlesFromHtml(directUrl, pResponse, webSubs)
+
+                        val btnCandidates = extractPlayerButtons(pResponse, directUrl)
+                        for ((rawBtnUrl, btnLabel) in btnCandidates) {
+                            val unescaped = rawBtnUrl.replace("&amp;", "&").trim()
+                            val cleanBtnUrl = unescaped.substringBefore("#").trim()
+                            if (!cleanBtnUrl.startsWith("http")) continue
+
+                            val isPlayerPage = cleanBtnUrl.contains("player-backup.php", true) ||
+                                (cleanBtnUrl.contains(".php", true) && !unescaped.contains(".m3u8", true) && !unescaped.contains(".mp4", true))
+
+                            if (isPlayerPage) {
+                                if (seenBackupPages.size < 2 && seenBackupPages.add(cleanBtnUrl)) {
+                                    try {
+                                        val backupHtml = app.get(
+                                            cleanBtnUrl,
+                                            referer = directUrl,
+                                            headers = mapOf("User-Agent" to userAgent)
+                                        ).text
+                                        extractSubtitlesFromHtml(cleanBtnUrl, backupHtml, webSubs)
+                                        for ((bRawUrl, bLabel) in extractPlayerButtons(backupHtml, cleanBtnUrl)) {
+                                            val bUnesc = bRawUrl.replace("&amp;", "&").trim()
+                                            val bClean = bUnesc.substringBefore("#").trim()
+                                            if (!bClean.startsWith("http")) continue
+                                            val isM3u8 = bUnesc.contains(".m3u8", true) || bClean.contains("/bl/", true) || bClean.contains("/cdn/", true)
+                                            val isMp4 = bUnesc.contains(".mp4", true)
+                                            step2Candidates.add(
+                                                StreamCandidate(
+                                                    url = bClean,
+                                                    referer = cleanBtnUrl,
+                                                    label = bLabel,
+                                                    qualityHint = parseQualityFromText(bLabel, bClean, Qualities.P1080.value),
+                                                    isM3u8Hint = isM3u8,
+                                                    isMp4Hint = isMp4
+                                                )
+                                            )
+                                        }
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            } else {
+                                val isM3u8 = unescaped.contains(".m3u8", true) ||
+                                    cleanBtnUrl.contains("svsoapp", true) ||
+                                    cleanBtnUrl.contains("/bl/", true) ||
+                                    cleanBtnUrl.contains("/cdn/", true)
+                                val isMp4 = unescaped.contains(".mp4", true)
+                                step2Candidates.add(
+                                    StreamCandidate(
+                                        url = cleanBtnUrl,
+                                        referer = directUrl,
+                                        label = btnLabel,
+                                        qualityHint = parseQualityFromText(btnLabel, cleanBtnUrl, Qualities.P1080.value),
+                                        isM3u8Hint = isM3u8,
+                                        isMp4Hint = isMp4
+                                    )
+                                )
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (e is java.util.concurrent.CancellationException) throw e
+                    }
+                }
+
+                if (step2Candidates.isNotEmpty()) {
+                    val probed = probeStreamCandidates(step2Candidates)
+                    for (item in probed.filter { it.isAlive }) {
+                        val c = item.candidate
+                        val emitted = if (item.isHls) {
+                            emitStream(
+                                streamUrl = c.url,
+                                referer = c.referer,
+                                callback = callback,
+                                seenStreamUrls = seenStreamUrls,
+                                labelHint = c.label,
+                                qualityHint = c.qualityHint,
+                                forceM3u8 = true,
+                                allowSingleVariantLabel = !item.isMasterPlaylist
+                            )
+                        } else {
+                            emitDirectVideo(
+                                streamUrl = c.url,
+                                referer = c.referer,
+                                callback = callback,
+                                seenStreamUrls = seenStreamUrls,
+                                labelHint = "${c.label} (MP4)",
+                                qualityHint = c.qualityHint
+                            )
+                        }
+                        if (emitted) foundStream = true
+                    }
+                }
+            }
+
+            // ----------------------------------------------------
+            // BƯỚC 3: DÙNG SNIFFSTREAM WEBVIEW NẾU CHƯA CÓ STREAM
+            // ----------------------------------------------------
+            if (!foundStream) {
+                val targetsToSniff = ArrayList<String>()
+                embedTargets.firstOrNull()?.let { targetsToSniff.add(it) }
+                if (cleanPlayPageUrl.isNotBlank() && !targetsToSniff.contains(cleanPlayPageUrl)) {
+                    targetsToSniff.add(cleanPlayPageUrl)
+                }
+
+                for (target in targetsToSniff) {
+                    val ref = if (target == cleanPlayPageUrl) "$mainUrl/" else cleanPlayPageUrl
+                    val seen = mutableListOf<String>()
+                    val sniffResults = sniffStream(target, ref, userAgent, seen)
+                    if (sniffResults.isNotEmpty()) {
+                        for (sr in sniffResults) {
+                            webSubs.addAll(sr.subs)
+                            val clean = sr.url.substringBefore("#")
+                            val extraHeaders = LinkedHashMap<String, String>()
+                            extraHeaders["User-Agent"] = sr.ua
+                            if (sr.referer.isNotBlank()) extraHeaders["Referer"] = sr.referer
+                            if (sr.origin.isNotBlank()) extraHeaders["Origin"] = sr.origin
+                            if (sr.cookie.isNotBlank()) extraHeaders["Cookie"] = sr.cookie
+
+                            val ok = emitStream(
+                                streamUrl = clean,
+                                referer = sr.referer.ifBlank { ref },
+                                callback = callback,
+                                seenStreamUrls = seenStreamUrls,
+                                labelHint = if (clean.contains(".mp4", true)) "WebView MP4" else "WebView",
+                                qualityHint = parseQualityFromText("", clean, Qualities.P1080.value),
+                                forceM3u8 = clean.contains(".m3u8", true) || clean.contains("master.txt", true),
+                                extraHeaders = extraHeaders
+                            )
+                            if (ok) foundStream = true
+                        }
+                        if (foundStream) {
+                            ClipboardLogger.logAndCopy(
+                                "YesMovies Sniff Success",
+                                "Bắt được ${sniffResults.size} stream qua WebView:\n${sniffResults.joinToString("\n") { it.url.take(180) }}"
+                            )
+                            break
+                        }
+                    } else {
+                        ClipboardLogger.logAndCopy(
+                            "YesMovies Failed",
+                            "Không bắt được stream tại $target.\nSeen URLs (${seen.size}):\n" + seen.takeLast(10).joinToString("\n")
+                        )
+                    }
+                }
+            }
+
+            // ----------------------------------------------------
+            // BƯỚC 4: GOM & TRẢ PHỤ ĐỀ (OpenSubtitles + SubDL + Web)
+            // ----------------------------------------------------
+            val extSubs: List<SubtitleFetcher.SubEntry> =
+                runCatching { subFuture.get(4_500L, TimeUnit.MILLISECONDS) }.getOrNull() ?: emptyList()
+
+            val seenSubUrls = HashSet<String>()
+            var subCount = 0
+
+            // 1. Ưu tiên Tiếng Việt (OpenSubtitles / SubDL -> Web)
+            for (sub in extSubs.filter { it.langCode == "vi" }) {
+                if (seenSubUrls.add(sub.url)) {
+                    subtitleCallback.invoke(SubtitleFile(sub.label, sub.url))
+                    subCount++
+                }
+            }
+            for ((lbl, url) in webSubs.filter { SubtitleFetcher.isVietnameseLabel(it.first) }) {
+                if (seenSubUrls.add(url)) {
+                    subtitleCallback.invoke(SubtitleFile(lbl, url))
+                    subCount++
+                }
+            }
+
+            // 2. Tiếng Anh (OpenSubtitles / SubDL -> Web tối đa 2)
+            for (sub in extSubs.filter { it.langCode == "en" }) {
+                if (seenSubUrls.add(sub.url)) {
+                    subtitleCallback.invoke(SubtitleFile(sub.label, sub.url))
+                    subCount++
+                }
+            }
+            for ((lbl, url) in webSubs.filter { SubtitleFetcher.isEnglishLabel(it.first) }.take(2)) {
+                if (seenSubUrls.add(url)) {
+                    subtitleCallback.invoke(SubtitleFile(lbl, url))
+                    subCount++
+                }
+            }
+
+            // 3. Các phụ đề khác trực tiếp từ web player
+            val langCounts = HashMap<String, Int>()
+            for ((lbl, url) in webSubs.filter {
+                !SubtitleFetcher.isVietnameseLabel(it.first) && !SubtitleFetcher.isEnglishLabel(it.first)
+            }) {
+                if (subCount >= 22) break
+                if (!seenSubUrls.add(url)) continue
+                val normLang = lbl.lowercase().replace(Regex("""[\d\s\-_().:]+"""), "").take(12)
+                val cnt = langCounts[normLang] ?: 0
+                if (cnt >= 3) continue
+                langCounts[normLang] = cnt + 1
+                subtitleCallback.invoke(SubtitleFile(lbl, url))
+                subCount++
+            }
+
+            if (subCount > 0) {
+                ClipboardLogger.log("YesMovies Subs", "Đã nạp $subCount phụ đề (OpenSubtitles + SubDL + Web)")
+            }
+
+            return foundStream
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            ClipboardLogger.logAndCopy("YesMovies Error", "${e.message}\n${e.stackTraceToString().take(800)}")
+            return foundStream
+        } finally {
+            subFuture.cancel(true)
+            subPool.shutdownNow()
+        }
+    }
+
+    private fun probeStreamCandidates(candidates: List<StreamCandidate>): List<ProbedStream> {
+        val unique = candidates.distinctBy { it.url }
+        val pool: ExecutorService = Executors.newFixedThreadPool(minOf(unique.size.coerceAtLeast(1), 6))
+        return try {
+            val futures = unique.map { cand ->
+                pool.submit(Callable<ProbedStream> {
+                    try {
+                        val reqBuilder = Request.Builder()
+                            .url(cand.url)
+                            .header("User-Agent", userAgent)
+                            .header("Referer", cand.referer)
+                            .header("Accept", "*/*")
+                        val origin = extractOrigin(cand.referer)
+                        if (origin.isNotBlank()) reqBuilder.header("Origin", origin)
+
+                        probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            if (!resp.isSuccessful) {
+                                return@Callable ProbedStream(cand, isAlive = false, isHls = false, isMasterPlaylist = false)
+                            }
+                            val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                            if (ct.contains("text/html")) {
+                                return@Callable ProbedStream(cand, isAlive = false, isHls = false, isMasterPlaylist = false)
+                            }
+                            val sample = runCatching { resp.peekBody(65_536).string() }.getOrNull().orEmpty()
+                            val trimmed = sample.trimStart()
+                            if (trimmed.startsWith("<!DOCTYPE", true) || trimmed.startsWith("<html", true)) {
+                                return@Callable ProbedStream(cand, isAlive = false, isHls = false, isMasterPlaylist = false)
+                            }
+                            val looksHls = trimmed.startsWith("#EXTM3U") || cand.isM3u8Hint ||
+                                ct.contains("mpegurl") || ct.contains("x-mpegurl")
+                            val isMaster = sample.contains("#EXT-X-STREAM-INF")
+                            ProbedStream(cand, isAlive = true, isHls = looksHls, isMasterPlaylist = isMaster)
+                        }
+                    } catch (_: Throwable) {
+                        ProbedStream(cand, isAlive = false, isHls = cand.isM3u8Hint, isMasterPlaylist = false)
+                    }
+                })
+            }
+            futures.mapNotNull { f ->
+                runCatching { f.get(7_500L, TimeUnit.MILLISECONDS) }.getOrNull()
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    private suspend fun emitStream(
+        streamUrl: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit,
+        seenStreamUrls: MutableSet<String>,
+        labelHint: String = "HD",
+        qualityHint: Int = Qualities.P1080.value,
+        forceM3u8: Boolean = false,
+        allowSingleVariantLabel: Boolean = false,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): Boolean {
+        val cleanUrl = streamUrl.trim()
+        if (!cleanUrl.startsWith("http")) return false
+        if (!seenStreamUrls.add(cleanUrl)) return false
+
+        val headers = LinkedHashMap<String, String>()
+        headers["User-Agent"] = userAgent
+        if (referer.isNotBlank()) headers["Referer"] = referer
+        val origin = extractOrigin(referer)
+        if (origin.isNotBlank()) headers["Origin"] = origin
+        headers["Accept"] = "*/*"
+        headers.putAll(extraHeaders)
+
+        val isHls = forceM3u8 ||
+            cleanUrl.contains(".m3u8", ignoreCase = true) ||
+            cleanUrl.contains("master.txt", ignoreCase = true)
+
+        if (isHls) {
+            val m3u8Links = if (!allowSingleVariantLabel) {
+                try {
+                    M3u8Helper.generateM3u8(
+                        source = name,
+                        streamUrl = cleanUrl,
+                        referer = referer,
+                        headers = headers
+                    )
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+
+            if (m3u8Links.size > 1) {
+                ClipboardLogger.log("YesMovies Quality", "Phát hiện ${m3u8Links.size} chất lượng HLS từ $cleanUrl")
+                m3u8Links.forEach(callback)
+                return true
+            } else if (m3u8Links.size == 1 && m3u8Links[0].quality != Qualities.Unknown.value && labelHint == "HD") {
+                callback.invoke(m3u8Links[0])
+                return true
+            } else {
+                val displayLabel = if (labelHint.isNotBlank()) "$name · $labelHint" else "$name HLS"
+                callback.invoke(
+                    newExtractorLink(
+                        source = name,
+                        name = displayLabel,
+                        url = cleanUrl,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = referer
+                        this.headers = headers
+                        this.quality = qualityHint
+                    }
+                )
+                return true
+            }
         } else {
+            val displayLabel = if (labelHint.isNotBlank()) "$name · $labelHint" else "$name Video"
             callback.invoke(
                 newExtractorLink(
                     source = name,
-                    name = "$name HD",
-                    url = streamUrl,
-                    type = if (streamUrl.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                    name = displayLabel,
+                    url = cleanUrl,
+                    type = ExtractorLinkType.VIDEO
                 ) {
                     this.referer = referer
                     this.headers = headers
-                    this.quality = Qualities.P1080.value
+                    this.quality = qualityHint
                 }
             )
+            return true
         }
     }
 
-    private fun extractSubtitles(html: String, subtitleCallback: (SubtitleFile) -> Unit) {
-        val found = mutableSetOf<String>()
+    private suspend fun emitDirectVideo(
+        streamUrl: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit,
+        seenStreamUrls: MutableSet<String>,
+        labelHint: String,
+        qualityHint: Int
+    ): Boolean {
+        return emitStream(
+            streamUrl = streamUrl,
+            referer = referer,
+            callback = callback,
+            seenStreamUrls = seenStreamUrls,
+            labelHint = labelHint,
+            qualityHint = qualityHint,
+            forceM3u8 = false
+        )
+    }
 
-        val subRegex = Regex("""data-src=["']([^"']+\.(?:vtt|srt)[^"']*)["']\s+label=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-        subRegex.findAll(html).forEach { match ->
-            val url = match.groupValues[1]
-            val label = match.groupValues[2]
+    private fun collectStaticVideoSources(pageUrl: String, html: String): List<StaticSource> {
+        val out = ArrayList<StaticSource>()
+        val seen = HashSet<String>()
+
+        // 1. Thẻ <source ...> bất kể thứ tự thuộc tính src / label / size / res / title
+        val sourceTagRegex = Regex("""<source\b([^>]+)>""", RegexOption.IGNORE_CASE)
+        sourceTagRegex.findAll(html).forEach { m ->
+            val attrs = m.groupValues[1]
+            val rawSrc = extractAttr(attrs, "src") ?: extractAttr(attrs, "data-src") ?: return@forEach
+            val src = absUrl(pageUrl, cleanJsUrl(rawSrc))
+            if (!src.startsWith("http") || src.contains("raw.githubusercontent.com")) return@forEach
+            if (!seen.add(src)) return@forEach
+            val lbl = extractAttr(attrs, "label")
+                ?: extractAttr(attrs, "size")
+                ?: extractAttr(attrs, "res")
+                ?: extractAttr(attrs, "title")
+                ?: "HD"
+            val q = parseQualityFromText(lbl, src, Qualities.P720.value)
+            val typeAttr = extractAttr(attrs, "type")?.lowercase().orEmpty()
+            val isM3u8 = src.contains(".m3u8", true) || typeAttr.contains("mpegurl")
+            out.add(StaticSource(src, lbl, pageUrl, q, forceM3u8 = isM3u8))
+        }
+
+        // 2. JSON sources [{ file/src: "...", label/size/res: "..." }]
+        val jsonObjRegex = Regex("""\{[^{}]*?"(?:file|src)"\s*:\s*"([^"]+)"[^{}]*?\}""", RegexOption.IGNORE_CASE)
+        jsonObjRegex.findAll(html).forEach { m ->
+            val block = m.value
+            val rawSrc = cleanJsUrl(m.groupValues[1])
+            if (rawSrc.contains(".vtt", true) || rawSrc.contains(".srt", true) ||
+                rawSrc.contains(".jpg", true) || rawSrc.contains(".png", true)
+            ) return@forEach
+            if (!rawSrc.contains(".m3u8", true) && !rawSrc.contains(".mp4", true) && !rawSrc.contains("master.txt", true)) return@forEach
+            val src = absUrl(pageUrl, rawSrc)
+            if (!src.startsWith("http") || !seen.add(src)) return@forEach
+            val lbl = Regex(""""(?:label|res|quality|size)"\s*:\s*"?([^",}]+)"?""", RegexOption.IGNORE_CASE)
+                .find(block)?.groupValues?.get(1)?.trim().orEmpty().ifBlank { "HD" }
+            val q = parseQualityFromText(lbl, src, Qualities.P1080.value)
+            out.add(StaticSource(src, lbl, pageUrl, q, forceM3u8 = src.contains(".m3u8", true)))
+        }
+
+        return out
+    }
+
+    private fun collectEmbedTargets(pageUrl: String, html: String, out: MutableSet<String>) {
+        val attrRegex = Regex(
+            """<(?:iframe|a|button|li|div)\b[^>]*?\b(?:src|data-embed|data-src|data-video|data-url|data-link)=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE
+        )
+        attrRegex.findAll(html).forEach { m ->
+            val raw = cleanJsUrl(m.groupValues[1]).trim()
+            if (raw.isBlank() || raw.startsWith("javascript:") || raw.startsWith("#")) return@forEach
+            val abs = absUrl(pageUrl, raw)
+            if (!abs.startsWith("http")) return@forEach
+            if (adHosts.any { abs.contains(it, true) }) return@forEach
+            if (abs.contains("challenges.cloudflare", true) ||
+                abs.contains("recaptcha", true) ||
+                abs.contains("youtube.com/embed", true) ||
+                abs.contains(".jpg", true) ||
+                abs.contains(".png", true) ||
+                abs.contains(".css", true) ||
+                abs.contains(".js", true) ||
+                abs.contains(".vtt", true) ||
+                abs.contains(".srt", true)
+            ) return@forEach
+            if (abs != pageUrl) out.add(abs)
+        }
+    }
+
+    private fun extractPlayerButtons(html: String, baseUrl: String): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        val seen = HashSet<String>()
+
+        val btnRegex = Regex(
+            """<button\b([^>]*\bdata-url=["'][^"']+["'][^>]*)>([\s\S]*?)</button>""",
+            RegexOption.IGNORE_CASE
+        )
+        btnRegex.findAll(html).forEach { m ->
+            val attrs = m.groupValues[1]
+            val rawUrl = extractAttr(attrs, "data-url")?.trim() ?: return@forEach
+            val url = absUrl(baseUrl, rawUrl.replace("&amp;", "&"))
+            val text = m.groupValues[2].replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                .ifBlank { "Server ${out.size + 1}" }
+            if (seen.add(url)) out.add(url to text)
+        }
+
+        // Fallback nếu trang dùng attribute data-url trên thẻ không phải button
+        if (out.isEmpty()) {
+            Regex("""data-url=["']([^"']+)["']""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
+                val url = absUrl(baseUrl, m.groupValues[1].replace("&amp;", "&").trim())
+                if (seen.add(url)) out.add(url to "Server ${out.size + 1}")
+            }
+        }
+        return out
+    }
+
+    private fun extractSubtitlesFromHtml(
+        baseUrl: String,
+        html: String,
+        collected: MutableList<Pair<String, String>>
+    ) {
+        val found = synchronized(collected) { collected.map { it.second }.toHashSet() }
+
+        // 1. Thẻ <track ...> bất kể thứ tự thuộc tính (data-src / src / label / srclang)
+        val trackRegex = Regex("""<track\b([^>]+)>""", RegexOption.IGNORE_CASE)
+        trackRegex.findAll(html).forEach { m ->
+            val attrs = m.groupValues[1]
+            val rawSrc = extractAttr(attrs, "data-src") ?: extractAttr(attrs, "src") ?: return@forEach
+            val url = absUrl(baseUrl, cleanJsUrl(rawSrc.trim()))
+            if (!url.startsWith("http")) return@forEach
+            val label = extractAttr(attrs, "label")
+                ?: extractAttr(attrs, "srclang")
+                ?: guessWebSubLabel(url)
             if (found.add(url)) {
-                subtitleCallback.invoke(SubtitleFile(lang = label, url = url))
-                ClipboardLogger.log("YesMovies Sub", "$label -> $url")
+                collected.add(label to url)
             }
         }
 
-        val jsonRegex = Regex("""\{[^{}]*?"file"\s*:\s*"([^"]+\.(?:vtt|srt)[^"]*)"[^{}]*?"label"\s*:\s*"([^"]+)"[^{}]*?\}""", RegexOption.IGNORE_CASE)
-        jsonRegex.findAll(html).forEach { match ->
-            val url = match.groupValues[1]
-            val label = match.groupValues[2]
-            if (found.add(url)) {
-                subtitleCallback.invoke(SubtitleFile(lang = label, url = url))
-                ClipboardLogger.log("YesMovies Sub", "$label -> $url")
+        // 2. JSON { "file": "...vtt/srt...", "label": "..." }
+        val jsonRegex = Regex(
+            """\{[^{}]*?"(?:file|src|url)"\s*:\s*"([^"]+\.(?:vtt|srt)[^"]*)"[^{}]*?"label"\s*:\s*"([^"]+)"[^{}]*?\}""",
+            RegexOption.IGNORE_CASE
+        )
+        jsonRegex.findAll(html).forEach { m ->
+            val url = absUrl(baseUrl, cleanJsUrl(m.groupValues[1].trim()))
+            val label = m.groupValues[2].trim().ifBlank { guessWebSubLabel(url) }
+            if (url.startsWith("http") && found.add(url)) {
+                collected.add(label to url)
             }
+        }
+    }
+
+    private fun extractAttr(attrs: String, name: String): String? {
+        val r = Regex("""\b$name\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+        val m = r.find(attrs) ?: return null
+        return (m.groupValues[1].ifEmpty { m.groupValues[2] }).trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun parseQualityFromText(label: String, url: String, defaultQ: Int): Int {
+        val combined = "$label $url".lowercase()
+        return when {
+            combined.contains("2160") || combined.contains("4k") -> Qualities.P2160.value
+            combined.contains("1440") || combined.contains("2k") -> Qualities.P1440.value
+            combined.contains("1080") || combined.contains("fhd") || combined.contains("full hd") || combined.contains("hq") -> Qualities.P1080.value
+            combined.contains("720") || combined.contains("hd") -> Qualities.P720.value
+            combined.contains("480") || combined.contains("sd") -> Qualities.P480.value
+            combined.contains("360") -> Qualities.P360.value
+            combined.contains("240") -> Qualities.P240.value
+            else -> defaultQ
+        }
+    }
+
+    private fun cleanMovieTitle(raw: String): String {
+        return raw
+            .replace(Regex("""^\s*Watch\s+""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s*(?:Online\s*Free|Free\s*Online|Full\s*Movie)?\s*[-|–]\s*YesMovies.*$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s*\((?:19|20)\d{2}\)\s*$"""), "")
+            .trim()
+            .ifBlank { raw }
+    }
+
+    private fun guessTitleFromUrl(url: String): String {
+        val slug = Regex("""/(?:movie|serie(?:/\d+)?)/([^/]+)""").find(url)?.groupValues?.get(1) ?: return ""
+        return slug
+            .replace(Regex("""-W\d+Zx$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""-(?:19|20)\d{2}$"""), "")
+            .replace("-", " ")
+            .trim()
+    }
+
+    private fun cleanJsUrl(s: String): String =
+        s.replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
+
+    private fun absUrl(base: String, u: String): String {
+        if (u.startsWith("http")) return u
+        if (u.startsWith("//")) return "https:$u"
+        val host = extractOrigin(base)
+        if (host.isBlank()) return u
+        return if (u.startsWith("/")) host + u else "$host/$u"
+    }
+
+    private fun extractOrigin(url: String): String =
+        Regex("""^(https?://[^/]+)""").find(url)?.groupValues?.get(1) ?: ""
+
+    private fun guessWebSubLabel(url: String): String {
+        val low = url.substringBefore("?").substringBefore("#").lowercase()
+        val file = low.substringAfterLast('/')
+        return when {
+            file.contains("vie") || file.contains("viet") || Regex("""(^|[._-])vi([._-]|$)""").containsMatchIn(file) -> "Tiếng Việt [Web]"
+            file.contains("eng") || Regex("""(^|[._-])en([._-]|$)""").containsMatchIn(file) -> "English [Web]"
+            else -> "Web Subtitle"
         }
     }
 }
