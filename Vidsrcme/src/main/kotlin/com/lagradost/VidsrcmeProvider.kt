@@ -23,6 +23,13 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 
 // =====================================================================================
 // 1. CẤU HÌNH API KEY VÀ PROXY
@@ -44,6 +51,17 @@ private fun parseRef(s: String): Ref? {
     val id = m.groupValues[2].toIntOrNull() ?: return null
     return Ref(m.groupValues[1], id, m.groupValues[3].toIntOrNull(), m.groupValues[4].toIntOrNull())
 }
+
+private data class SniffResult(
+    val url: String,
+    val subs: List<Pair<String, String>> = emptyList()
+)
+
+private data class CachedMeta(
+    val imdbId: String?,
+    val title: String?,
+    val year: Int?
+)
 
 // =====================================================================================
 // 2. CÁC HÀM GỌI API HỖ TRỢ
@@ -100,6 +118,8 @@ class VidsrcmeProvider : MainAPI() {
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
+    private val metaCache = ConcurrentHashMap<Int, CachedMeta>()
+
     override val mainPage = mainPageOf(
         "$TMDB_BASE_URL/trending/all/day?api_key=$TMDB_API_KEY" to "Trending Today",
         "$TMDB_BASE_URL/movie/popular?api_key=$TMDB_API_KEY" to "Popular Movies",
@@ -139,7 +159,7 @@ class VidsrcmeProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
-            val q = java.net.URLEncoder.encode(query, "UTF-8")
+            val q = URLEncoder.encode(query, "UTF-8")
             val json = JSONObject(app.get("$TMDB_BASE_URL/search/multi?api_key=$TMDB_API_KEY&query=$q").text)
             val results = json.optJSONArray("results") ?: return emptyList()
             val out = mutableListOf<SearchResponse>()
@@ -171,13 +191,18 @@ class VidsrcmeProvider : MainAPI() {
         val mediaType = ref.type
         val tmdbIdInt = ref.id
         try {
-            val response = app.get("$TMDB_BASE_URL/$mediaType/$tmdbIdInt?api_key=$TMDB_API_KEY").text
+            val response = app.get("$TMDB_BASE_URL/$mediaType/$tmdbIdInt?api_key=$TMDB_API_KEY&append_to_response=external_ids").text
             val json = JSONObject(response)
             if (json.has("status_code")) throw Exception("TMDB: ${json.optString("status_message")}")
             val title = json.optString("title", json.optString("name"))
             val description = json.optString("overview")
             val posterUrl = poster(json.optString("poster_path"))
             val year = json.optString("release_date", json.optString("first_air_date")).take(4).toIntOrNull()
+            val imdbId = json.optString("imdb_id")
+                .ifBlank { json.optJSONObject("external_ids")?.optString("imdb_id").orEmpty() }
+                .takeIf { it.startsWith("tt") }
+
+            metaCache[tmdbIdInt] = CachedMeta(imdbId, title.takeIf { it.isNotBlank() }, year)
 
             val canonical = "vidsrcme:$mediaType:$tmdbIdInt"
             if (mediaType == "tv") {
@@ -220,27 +245,29 @@ class VidsrcmeProvider : MainAPI() {
     }
 
     // =====================================================================================
-    // HÀM WEBVIEW "THẦN THÁNH": CHẠM THẬT + CHẶN POPUP
+    // HÀM WEBVIEW: CHẠM THẬT + CHẶN POPUP + BẮT STREAM & PHỤ ĐỀ WEB
     // =====================================================================================
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun sniffStream(pageUrl: String, referer: String, ua: String, seen: MutableList<String>): String? {
+    private suspend fun sniffStream(pageUrl: String, referer: String, ua: String, seen: MutableList<String>): SniffResult? {
         return suspendCoroutine { cont ->
             val handler = Handler(Looper.getMainLooper())
             handler.post {
-                // ⭐ SỬA LỖI CONTEXT: Chỉ dùng CommonActivity, bỏ CloudStreamApp
                 val ctx: Context? = CommonActivity.activity
                 if (ctx == null) {
                     ClipboardLogger.logAndCopy("Sniff", "Không có Context để tạo WebView")
                     cont.resume(null)
                     return@post
                 }
-                
+
                 try {
                     val w = 1080
                     val h = 1920
                     val wv = WebView(ctx)
                     var finished = false
-                    fun finish(res: String?) {
+                    val foundSubs = Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+                    val seenSubUrls = Collections.synchronizedSet(mutableSetOf<String>())
+
+                    fun finish(res: SniffResult?) {
                         if (finished) return
                         finished = true
                         handler.removeCallbacksAndMessages(null)
@@ -251,8 +278,11 @@ class VidsrcmeProvider : MainAPI() {
                         } catch (_: Exception) {}
                         cont.resume(res)
                     }
+
                     val streamRegex = Regex("""\.m3u8|\.mpd|master\.txt""", RegexOption.IGNORE_CASE)
+                    val subUrlRegex = Regex("""\.(vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
                     val junkRegex = Regex("""\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf)(\?|$)""", RegexOption.IGNORE_CASE)
+
                     wv.settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
@@ -289,8 +319,14 @@ class VidsrcmeProvider : MainAPI() {
                         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                             val u = request?.url?.toString() ?: return null
                             if (!junkRegex.containsMatchIn(u) && seen.size < 80) seen.add(u.take(220))
+                            if (subUrlRegex.containsMatchIn(u)) {
+                                if (seenSubUrls.add(u)) {
+                                    foundSubs.add(guessWebSubLabel(u) to u)
+                                }
+                            }
                             if (streamRegex.containsMatchIn(u) && !u.contains("/embed/iframe_player/")) {
-                                handler.post { finish(u) }
+                                val subsSnapshot = synchronized(foundSubs) { foundSubs.toList() }
+                                handler.post { finish(SniffResult(u, subsSnapshot)) }
                             }
                             return null
                         }
@@ -332,8 +368,39 @@ class VidsrcmeProvider : MainAPI() {
         return if (u.startsWith("/")) host + u else "$host/$u"
     }
 
-    override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        ClipboardLogger.reset() // ⭐ Thêm reset để xoá log cũ
+    private fun guessWebSubLabel(url: String): String {
+        val low = url.substringBefore("?").lowercase()
+        val file = low.substringAfterLast('/')
+        return when {
+            file.contains("vie") || file.contains("viet") || Regex("""(^|[._-])vi([._-]|$)""").containsMatchIn(file) -> "Tiếng Việt [Web]"
+            file.contains("eng") || Regex("""(^|[._-])en([._-]|$)""").containsMatchIn(file) -> "English [Web]"
+            else -> "Web Subtitle"
+        }
+    }
+
+    private fun collectWebSubsFromText(baseUrl: String, text: String, out: MutableList<Pair<String, String>>) {
+        val seen = out.map { it.second }.toHashSet()
+        val jsonTrackRegex = Regex(
+            """\{[^{}]*?"(?:file|url|src)"\s*:\s*"([^"]+\.(?:vtt|srt)[^"]*)"[^{}]*?(?:"(?:label|lang|language)"\s*:\s*"([^"]+)")?[^{}]*?\}""",
+            RegexOption.IGNORE_CASE
+        )
+        jsonTrackRegex.findAll(text).forEach { m ->
+            val rawUrl = cleanJsUrl(m.groupValues[1])
+            val full = absUrl(baseUrl, rawUrl)
+            if (full.startsWith("http") && seen.add(full)) {
+                val lbl = m.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() } ?: guessWebSubLabel(full)
+                out.add(lbl to full)
+            }
+        }
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        ClipboardLogger.reset()
         ClipboardLogger.logAndCopy("LoadLinks Start", "Data: $data")
         val ref = parseRef(data)
         if (ref == null) {
@@ -345,8 +412,6 @@ class VidsrcmeProvider : MainAPI() {
         val season = ref.season
         val episode = ref.episode
 
-        ApiServices.sendTraktScrobble("start", type, tmdbId, 0f, season, episode)
-
         val embedUrl = if (type == "movie") {
             "https://vidsrc.me/embed/movie/$tmdbId"
         } else {
@@ -357,7 +422,28 @@ class VidsrcmeProvider : MainAPI() {
             "https://vidsrc.me/embed/tv/$tmdbId/$season/$episode"
         }
 
+        val cachedMeta = metaCache[tmdbId]
+        val subPool: ExecutorService = Executors.newSingleThreadExecutor()
+        val subFuture: Future<List<SubtitleFetcher.SubEntry>> = subPool.submit(
+            Callable<List<SubtitleFetcher.SubEntry>> {
+                SubtitleFetcher.fetch(
+                    SubtitleFetcher.Query(
+                        imdbId = cachedMeta?.imdbId,
+                        tmdbId = tmdbId.toString(),
+                        title = cachedMeta?.title.orEmpty(),
+                        year = cachedMeta?.year,
+                        season = if (type == "tv") season else null,
+                        episode = if (type == "tv") episode else null,
+                        isSeries = (type == "tv")
+                    )
+                )
+            }
+        )
+
+        ApiServices.sendTraktScrobble("start", type, tmdbId, 0f, season, episode)
+
         val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+        val webSubs = mutableListOf<Pair<String, String>>()
 
         try {
             val shEmbed = if (type == "movie") "https://vidsrc.sh/embed/movie/$tmdbId/" else "https://vidsrc.sh/embed/tv/$tmdbId/$season/$episode/"
@@ -367,6 +453,8 @@ class VidsrcmeProvider : MainAPI() {
             else "https://vidsrc.sh/vs_src.php?type=tv&id=$tmdbId&season=$season&episode=$episode"
             val r2 = app.get(srcApi, headers = mapOf("User-Agent" to ua, "Accept" to "application/json", "Referer" to shEmbed, "Origin" to "https://vidsrc.sh"))
             ClipboardLogger.logAndCopy("Step2 vs_src.php", "HTTP ${r2.code}\n${r2.text.take(500)}")
+            collectWebSubsFromText(srcApi, r2.text, webSubs)
+
             val if2 = Regex("\"src\"\\s*:\\s*\"([^\"]+)\"").find(r2.text)?.groupValues?.get(1)?.let { cleanJsUrl(it) }
             ClipboardLogger.logAndCopy("Step2 src", "$if2")
 
@@ -374,6 +462,7 @@ class VidsrcmeProvider : MainAPI() {
             if (if2 != null) {
                 val r3 = app.get(if2, headers = mapOf("User-Agent" to ua, "Referer" to "https://vidsrc.sh/"))
                 ClipboardLogger.logAndCopy("Step3 landing", "HTTP ${r3.code}, ${r3.text.length} bytes\n" + r3.text.take(300))
+                collectWebSubsFromText(if2, r3.text, webSubs)
                 val pu = Regex("\"playerUrl\"\\s*:\\s*\"([^\"]+)\"").find(r3.text)?.groupValues?.get(1)
                 ClipboardLogger.logAndCopy("Step3 playerUrl", "$pu")
                 if (pu != null) playerPage = absUrl(if2, cleanJsUrl(pu))
@@ -384,8 +473,8 @@ class VidsrcmeProvider : MainAPI() {
             val refererForWv = if2 ?: if1 ?: "https://vidsrc.me/"
             ClipboardLogger.logAndCopy("Step4 WebView", "Mở: $target\nReferer: $refererForWv")
             val seen = mutableListOf<String>()
-            val hit: String? = sniffStream(target, refererForWv, ua, seen)
-            val finalUrl: String? = hit
+            val hit: SniffResult? = sniffStream(target, refererForWv, ua, seen)
+            val finalUrl: String? = hit?.url
             ClipboardLogger.logAndCopy("Step4 requests (${seen.size})", seen.joinToString("\n"))
             ClipboardLogger.logAndCopy("Step4 kết quả", "url=$finalUrl")
 
@@ -394,8 +483,54 @@ class VidsrcmeProvider : MainAPI() {
                 return false
             }
 
+            if (hit != null) webSubs.addAll(hit.subs)
+            val extSubs: List<SubtitleFetcher.SubEntry> =
+                runCatching { subFuture.get(4_500L, TimeUnit.MILLISECONDS) }.getOrNull() ?: emptyList()
+
+            val seenSubUrls = HashSet<String>()
+            var subCount = 0
+
+            // 1. Ưu tiên Tiếng Việt (OpenSubtitles / SubDL -> Web)
+            for (sub in extSubs.filter { it.langCode == "vi" }) {
+                if (seenSubUrls.add(sub.url)) {
+                    subtitleCallback.invoke(SubtitleFile(sub.label, sub.url))
+                    subCount++
+                }
+            }
+            for ((lbl, url) in webSubs.filter { SubtitleFetcher.isVietnameseLabel(it.first) }) {
+                if (seenSubUrls.add(url)) {
+                    subtitleCallback.invoke(SubtitleFile(lbl, url))
+                    subCount++
+                }
+            }
+
+            // 2. Tiếng Anh (OpenSubtitles / SubDL -> Web)
+            for (sub in extSubs.filter { it.langCode == "en" }) {
+                if (seenSubUrls.add(sub.url)) {
+                    subtitleCallback.invoke(SubtitleFile(sub.label, sub.url))
+                    subCount++
+                }
+            }
+            for ((lbl, url) in webSubs.filter { SubtitleFetcher.isEnglishLabel(it.first) }.take(2)) {
+                if (seenSubUrls.add(url)) {
+                    subtitleCallback.invoke(SubtitleFile(lbl, url))
+                    subCount++
+                }
+            }
+
+            // 3. Các phụ đề khác trực tiếp từ web player (nếu có)
+            for ((lbl, url) in webSubs.filter {
+                !SubtitleFetcher.isVietnameseLabel(it.first) && !SubtitleFetcher.isEnglishLabel(it.first)
+            }.take(5)) {
+                if (seenSubUrls.add(url)) {
+                    subtitleCallback.invoke(SubtitleFile(lbl, url))
+                    subCount++
+                }
+            }
+
             ApiServices.sendTraktScrobble("stop", type, tmdbId, 100f, season, episode)
             val origin = Regex("""^(https?://[^/]+)""").find(refererForWv)?.groupValues?.get(1) ?: "https://vidsrc.me"
+            ClipboardLogger.logAndCopy("Success", "URL: ${finalUrl.take(300)}\nOrigin: $origin\nSubs: $subCount")
             callback.invoke(
                 newExtractorLink(this.name, "Vidsrcme", finalUrl, ExtractorLinkType.M3U8) {
                     this.referer = "$origin/"
@@ -408,6 +543,9 @@ class VidsrcmeProvider : MainAPI() {
             if (e is java.util.concurrent.CancellationException) throw e
             ClipboardLogger.logAndCopy("Exception", "Error: ${e.message}\nStackTrace: ${e.stackTraceToString().take(1500)}")
             return false
+        } finally {
+            subFuture.cancel(true)
+            subPool.shutdownNow()
         }
     }
 }
