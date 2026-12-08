@@ -83,9 +83,9 @@ class YesMoviesProvider : MainAPI() {
 
     private val probeClient: OkHttpClient by lazy {
         app.baseClient.newBuilder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
-            .callTimeout(7, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
     }
@@ -220,7 +220,7 @@ class YesMoviesProvider : MainAPI() {
                     }
 
                     val streamRegex = Regex(
-                        """\.m3u8|\.mpd|master\.txt|\.mp4(\?|$|#)|svsoapp\.nontongo\.win|/bl/|/hls2/""",
+                        """\.m3u8|\.mpd|master\.txt|\.mp4(\?|$|#)|svsoapp\.nontongo\.win|/bl/|/hls2/|/cdn/""",
                         RegexOption.IGNORE_CASE
                     )
                     val subUrlRegex = Regex("""\.(vtt|srt)(\?|$|#)""", RegexOption.IGNORE_CASE)
@@ -962,11 +962,16 @@ class YesMoviesProvider : MainAPI() {
 
                 for (directUrl in directUrls) {
                     try {
-                        val pResponse = app.get(
-                            directUrl,
-                            referer = "https://nontongo.win/",
-                            headers = mapOf("User-Agent" to userAgent)
-                        ).text
+                        val pReq = Request.Builder()
+                            .url(directUrl)
+                            .header("User-Agent", userAgent)
+                            .header("Referer", "https://nontongo.win/")
+                            .header("Accept", "text/html,application/xhtml+xml")
+                            .build()
+                        val pResponse = probeClient.newCall(pReq).execute().use { resp ->
+                            if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                        }
+                        if (pResponse.isBlank()) continue
                         extractSubtitlesFromHtml(directUrl, pResponse, webSubs)
 
                         val btnCandidates = extractPlayerButtons(pResponse, directUrl)
@@ -981,11 +986,16 @@ class YesMoviesProvider : MainAPI() {
                             if (isPlayerPage) {
                                 if (seenBackupPages.size < 2 && seenBackupPages.add(cleanBtnUrl)) {
                                     try {
-                                        val backupHtml = app.get(
-                                            cleanBtnUrl,
-                                            referer = directUrl,
-                                            headers = mapOf("User-Agent" to userAgent)
-                                        ).text
+                                        val bReq = Request.Builder()
+                                            .url(cleanBtnUrl)
+                                            .header("User-Agent", userAgent)
+                                            .header("Referer", directUrl)
+                                            .header("Accept", "text/html,application/xhtml+xml")
+                                            .build()
+                                        val backupHtml = probeClient.newCall(bReq).execute().use { resp ->
+                                            if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                                        }
+                                        if (backupHtml.isBlank()) continue
                                         extractSubtitlesFromHtml(cleanBtnUrl, backupHtml, webSubs)
                                         for ((bRawUrl, bLabel) in extractPlayerButtons(backupHtml, cleanBtnUrl)) {
                                             val bUnesc = bRawUrl.replace("&amp;", "&").trim()
@@ -1100,14 +1110,21 @@ class YesMoviesProvider : MainAPI() {
                             if (sr.origin.isNotBlank()) extraHeaders["Origin"] = sr.origin
                             if (sr.cookie.isNotBlank()) extraHeaders["Cookie"] = sr.cookie
 
+                            val isM3u8Stream = sr.url.contains(".m3u8", true) ||
+                                clean.contains("master.txt", true) ||
+                                clean.contains("/cdn/", true) ||
+                                clean.contains("/bl/", true) ||
+                                clean.contains("/hls2/", true) ||
+                                clean.contains("svsoapp", true)
+
                             val ok = emitStream(
                                 streamUrl = clean,
                                 referer = sr.referer.ifBlank { ref },
                                 callback = callback,
                                 seenStreamUrls = seenStreamUrls,
-                                labelHint = if (clean.contains(".mp4", true)) "WebView MP4" else "WebView",
+                                labelHint = if (isM3u8Stream) "WebView" else if (clean.contains(".mp4", true)) "WebView MP4" else "WebView",
                                 qualityHint = parseQualityFromText("", clean, Qualities.P1080.value),
-                                forceM3u8 = clean.contains(".m3u8", true) || clean.contains("master.txt", true),
+                                forceM3u8 = isM3u8Stream,
                                 extraHeaders = extraHeaders
                             )
                             if (ok) foundStream = true
@@ -1218,7 +1235,7 @@ class YesMoviesProvider : MainAPI() {
                             if (ct.contains("text/html")) {
                                 return@Callable ProbedStream(cand, isAlive = false, isHls = false, isMasterPlaylist = false)
                             }
-                            val sample = runCatching { resp.peekBody(65_536).string() }.getOrNull().orEmpty()
+                            val sample = runCatching { resp.peekBody(4_096).string() }.getOrNull().orEmpty()
                             val trimmed = sample.trimStart()
                             if (trimmed.startsWith("<!DOCTYPE", true) || trimmed.startsWith("<html", true)) {
                                 return@Callable ProbedStream(cand, isAlive = false, isHls = false, isMasterPlaylist = false)
@@ -1234,10 +1251,80 @@ class YesMoviesProvider : MainAPI() {
                 })
             }
             futures.mapNotNull { f ->
-                runCatching { f.get(7_500L, TimeUnit.MILLISECONDS) }.getOrNull()
+                runCatching { f.get(12_500L, TimeUnit.MILLISECONDS) }.getOrNull()
             }
         } finally {
             pool.shutdownNow()
+        }
+    }
+
+    /**
+     * Khắc phục lỗi ExoPlayer 3003 khi playlist HLS khai báo `#EXT-X-MAP` nhưng segment thực chất là MPEG-TS (`0x47`),
+     * đồng thời tự nhận diện `#EXTM3U` cho các URL không có đuôi `.m3u8` (vd: `/cdn/...`).
+     */
+    private fun inspectAndSanitizeHls(
+        streamUrl: String,
+        headers: Map<String, String>
+    ): Pair<Boolean, String> {
+        return try {
+            val reqB = Request.Builder().url(streamUrl)
+            headers.forEach { (k, v) -> reqB.header(k, v) }
+            probeClient.newCall(reqB.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return false to streamUrl
+                val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                val peek = runCatching { resp.peekBody(4_096).string() }.getOrNull().orEmpty().trimStart()
+                val looksHls = peek.startsWith("#EXTM3U") || ct.contains("mpegurl") || ct.contains("x-mpegurl")
+                if (!looksHls) return false to streamUrl
+
+                val fullBody = if (peek.contains("#EXT-X-MAP:", ignoreCase = true) &&
+                    !peek.contains("#EXT-X-STREAM-INF", ignoreCase = true)
+                ) {
+                    resp.body?.string().orEmpty()
+                } else {
+                    return true to streamUrl
+                }
+
+                if (fullBody.isBlank()) return true to streamUrl
+
+                val mapMatch = Regex("""#EXT-X-MAP:[^\r\n]*\bURI=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(fullBody)
+                    ?: return true to streamUrl
+                val mapUrl = absUrl(streamUrl, mapMatch.groupValues[1])
+
+                val mapReqB = Request.Builder().url(mapUrl)
+                headers.forEach { (k, v) -> mapReqB.header(k, v) }
+                val isMpegTs = probeClient.newCall(mapReqB.build()).execute().use { mResp ->
+                    if (!mResp.isSuccessful) false
+                    else {
+                        val bytes = runCatching { mResp.peekBody(32).bytes() }.getOrNull() ?: ByteArray(0)
+                        val asAscii = String(bytes, Charsets.ISO_8859_1)
+                        bytes.isNotEmpty() && bytes[0] == 0x47.toByte() &&
+                            !asAscii.contains("ftyp") && !asAscii.contains("moov")
+                    }
+                }
+
+                if (!isMpegTs) return true to streamUrl
+
+                val cleanedLines = fullBody.lineSequence().mapNotNull { rawLine ->
+                    val line = rawLine.trimEnd('\r')
+                    val trimmed = line.trim()
+                    if (trimmed.startsWith("#EXT-X-MAP:", ignoreCase = true)) {
+                        null
+                    } else if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith("http")) {
+                        absUrl(streamUrl, trimmed)
+                    } else {
+                        line
+                    }
+                }.joinToString("\n")
+
+                val localUrl = LocalSubServer.publish(
+                    "hls_${System.nanoTime()}.m3u8",
+                    cleanedLines.toByteArray(Charsets.UTF_8)
+                )
+                ClipboardLogger.log("YesMovies HLS", "Đã gỡ #EXT-X-MAP MPEG-TS -> $localUrl")
+                true to localUrl
+            }
+        } catch (_: Throwable) {
+            false to streamUrl
         }
     }
 
@@ -1264,16 +1351,25 @@ class YesMoviesProvider : MainAPI() {
         headers["Accept"] = "*/*"
         headers.putAll(extraHeaders)
 
-        val isHls = forceM3u8 ||
+        var isHls = forceM3u8 ||
             cleanUrl.contains(".m3u8", ignoreCase = true) ||
             cleanUrl.contains("master.txt", ignoreCase = true)
 
+        var playableUrl = cleanUrl
+        if (isHls || !cleanUrl.contains(".mp4", ignoreCase = true)) {
+            val (detectedHls, sanitizedUrl) = inspectAndSanitizeHls(cleanUrl, headers)
+            if (detectedHls) {
+                isHls = true
+                playableUrl = sanitizedUrl
+            }
+        }
+
         if (isHls) {
-            val m3u8Links = if (!allowSingleVariantLabel) {
+            val m3u8Links = if (!allowSingleVariantLabel && playableUrl == cleanUrl) {
                 try {
                     M3u8Helper.generateM3u8(
                         source = name,
-                        streamUrl = cleanUrl,
+                        streamUrl = playableUrl,
                         referer = referer,
                         headers = headers
                     )
@@ -1297,7 +1393,7 @@ class YesMoviesProvider : MainAPI() {
                     newExtractorLink(
                         source = name,
                         name = displayLabel,
-                        url = cleanUrl,
+                        url = playableUrl,
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = referer
