@@ -2,7 +2,7 @@ cloudstream {
     description = "Vidapi.ru - The Movie and TVserie"
     authors = listOf("silentmist3590")
     status = 1
-    version = 11
+    version = 12
     tvTypes = listOf("Movie","TVSeries")
     requiresResources = false
     language = "en"
