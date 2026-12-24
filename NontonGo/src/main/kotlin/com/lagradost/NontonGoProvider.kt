@@ -717,193 +717,223 @@ class NontonGoProvider : MainAPI() {
     )
 
     // ==========================================
-    // KHỐI BẮT LINK BẰNG WEBVIEW (ĐÃ ĐƯỢC VÁ LỖI CHẶN QUẢNG CÁO)
+    // KHỐI BẮT LINK BẰNG WEBVIEW (ĐÃ VÁ VIDNEST, IFRAME, HEADER & LỖI 2001)
     // ==========================================
     private data class SniffedStream(
-    val url: String,
-    val referer: String,
-    val origin: String,
-    val cookie: String = ""
-)
+        val url: String,
+        val referer: String,
+        val origin: String,
+        val userAgent: String = "",
+        val cookie: String = ""
+    )
 
-private fun extractOrigin(url: String): String {
-    return try {
-        val u = java.net.URI(url)
-        if (u.scheme != null && u.host != null) "${u.scheme}://${u.host}" else ""
-    } catch (_: Exception) {
-        ""
+    private fun extractOrigin(url: String): String {
+        return try {
+            val u = java.net.URI(url)
+            if (u.scheme != null && u.host != null) "${u.scheme}://${u.host}" else ""
+        } catch (_: Exception) {
+            ""
+        }
     }
-}
-@SuppressLint("SetJavaScriptEnabled")
-private suspend fun sniffStream(
-    pageUrl: String,
-    referer: String,
-    ua: String,
-    seen: MutableList<String>
-): SniffedStream? {
-    val handler = android.os.Handler(android.os.Looper.getMainLooper())
-    return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-        val act = ClipboardLogger.currentActivity()
-        val appCtx = ClipboardLogger.appContext()
-        handler.post {
-            val ctx = act ?: appCtx
-            if (ctx == null) {
-                ClipboardLogger.logAndCopy("Sniff", "Không có Context để tạo WebView")
-                if (cont.isActive) cont.resumeWith(Result.success(null))
-                return@post
-            }
-            try {
-                val w = 1080
-                val h = 1920
-                val wv = WebView(ctx)
-                var finished = false
-                fun finish(res: SniffedStream?) {
-                    if (finished) return
-                    finished = true
-                    handler.removeCallbacksAndMessages(null)
-                    try {
-                        wv.stopLoading()
-                        (wv.parent as? ViewGroup)?.removeView(wv)
-                        wv.destroy()
-                    } catch (_: Exception) {
-                    }
-                    if (cont.isActive) cont.resumeWith(Result.success(res))
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun sniffStream(
+        pageUrl: String,
+        referer: String,
+        ua: String,
+        seen: MutableList<String>
+    ): SniffedStream? {
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            val act = ClipboardLogger.currentActivity()
+            val appCtx = ClipboardLogger.appContext()
+            handler.post {
+                val ctx = act ?: appCtx
+                if (ctx == null) {
+                    ClipboardLogger.logAndCopy("Sniff", "Không có Context để tạo WebView")
+                    if (cont.isActive) cont.resumeWith(Result.success(null))
+                    return@post
                 }
-
-                // Bắt HLS/MPD/master.txt/svsoapp, loại trừ phụ đề và YouTube
-                val streamRegex = Regex("""\.m3u8|\.mpd|master\.txt|/hls\d*/|/bl/|svsoapp\.nontongo\.win""", RegexOption.IGNORE_CASE)
-                val adDomainsRegex = Regex("""ay267\.com|pyppo\.com|dtscout\.com|llvpn\.com|accountut\.com|histats\.com|whomeetstare\.com|popads\.net""", RegexOption.IGNORE_CASE)
-                val ytNoiseRegex = Regex("""youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com|ytimg\.com""", RegexOption.IGNORE_CASE)
-                val junkRegex = Regex("""\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf)(\?|$)""", RegexOption.IGNORE_CASE)
-
-                wv.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    mediaPlaybackRequiresUserGesture = false
-                    javaScriptCanOpenWindowsAutomatically = false
-                    setSupportMultipleWindows(false)
-                    userAgentString = ua
-                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                }
-                android.webkit.CookieManager.getInstance().setAcceptCookie(true)
-                android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
-
-                wv.webChromeClient = object : WebChromeClient() {
-                    override fun onCreateWindow(
-                        view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?
-                    ): Boolean = false
-                }
-
-                val fakePopup = "try{window.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}"
-                val playJs = "(function(){" +
-                    "try{document.querySelectorAll('iframe[src*=\"youtube\"],div[style*=\"z-index: 999999\"],div[style*=\"z-index: 2147483647\"]').forEach(function(e){e.remove();});}catch(e){}" +
-                    "function fire(el){if(!el)return;try{el.click();}catch(e){}}" +
-                    "fire(document.getElementById('playBtn'));" +
-                    "fire(document.querySelector('.play-btn,.video-play-button,#playBtn'));" +
-                    "var v=document.querySelector('video');if(v){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){});}" +
-                    "})();"
-
-                // Chỉ đổi server nếu sau 8 giây vẫn chưa bắt được stream (tránh bấm lặp làm mất server tốt)
-                val switchSrvJs = "(function(){" +
-                    "var btn=document.getElementById('srvBtn');" +
-                    "if(btn){try{btn.click();}catch(e){}}" +
-                    "setTimeout(function(){var items=document.querySelectorAll('.srv-menu-item,.dropdown-item');if(items.length>1){try{items[1].click();}catch(e){}}},400);" +
-                    "})();"
-
-                var taps = 0
-                var switchedServer = false
-                fun tap() {
-                    if (finished) return
-                    taps++
-                    try {
-                        wv.evaluateJavascript(fakePopup + playJs, null)
-                        if (!switchedServer && taps == 5) {
-                            switchedServer = true
-                            wv.evaluateJavascript(switchSrvJs, null)
-                        }
-                        val t = SystemClock.uptimeMillis()
-                        val d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
-                        val u = MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
-                        wv.dispatchTouchEvent(d)
-                        wv.dispatchTouchEvent(u)
-                        d.recycle(); u.recycle()
-                    } catch (_: Exception) {
-                    }
-                    if (taps < 20) handler.postDelayed({ tap() }, 1500)
-                }
-
-                wv.webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                        val u = request?.url?.toString() ?: return null
-
-                        // Chặn quảng cáo và YouTube telemetry để khỏi làm nghẽn WebView
-                        if (adDomainsRegex.containsMatchIn(u) || ytNoiseRegex.containsMatchIn(u)) {
-                            return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
-                        }
-
-                        if (!junkRegex.containsMatchIn(u) && !u.contains("sub.vdrk.site")) {
-                            synchronized(seen) {
-                                if (seen.size < 80) seen.add(u.take(220))
-                            }
-                        }
-
-                        if (streamRegex.containsMatchIn(u) &&
-                            !u.contains("/embed/iframe_player/") &&
-                            !u.contains("view1.php") &&
-                            !u.contains(".vtt") &&
-                            !u.contains(".srt")
-                        ) {
-                            val reqHeaders = request.requestHeaders ?: emptyMap()
-                            val realRef = reqHeaders.entries
-                                .firstOrNull { it.key.equals("Referer", ignoreCase = true) }
-                                ?.value?.takeIf { it.isNotBlank() }
-                                ?: referer
-                            val realOrigin = reqHeaders.entries
-                                .firstOrNull { it.key.equals("Origin", ignoreCase = true) }
-                                ?.value?.takeIf { it.isNotBlank() }
-                                ?: extractOrigin(realRef)
-                            val cookie = try {
-                                android.webkit.CookieManager.getInstance()?.getCookie(u).orEmpty()
-                            } catch (_: Exception) {
-                                ""
-                            }
-                            handler.post {
-                                finish(SniffedStream(u, realRef, realOrigin, cookie))
-                            }
-                        }
-                        return null
-                    }
-
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                        val u = request?.url?.toString() ?: return false
-                        if (adDomainsRegex.containsMatchIn(u) || ytNoiseRegex.containsMatchIn(u) || u.startsWith("intent://")) {
-                            return true
-                        }
-                        return !(u.contains("nontongo.win") || u.contains("svsoapp"))
-                    }
-
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        handler.postDelayed({ tap() }, 800)
-                    }
-                }
-
-                wv.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
-                wv.layout(0, 0, w, h)
-                wv.translationX = -4000f
                 try {
-                    act?.addContentView(wv, ViewGroup.LayoutParams(w, h))
-                } catch (_: Exception) {
+                    val w = 1080
+                    val h = 1920
+                    val wv = WebView(ctx)
+                    var finished = false
+                    fun finish(res: SniffedStream?) {
+                        if (finished) return
+                        finished = true
+                        handler.removeCallbacksAndMessages(null)
+                        try {
+                            wv.stopLoading()
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            wv.destroy()
+                        } catch (_: Exception) {
+                        }
+                        if (cont.isActive) cont.resumeWith(Result.success(res))
+                    }
+
+                    // Mở rộng regex bắt HLS/MPD/master.txt/index.txt/MP4 và svsoapp
+                    val streamRegex = Regex(
+                        """\.m3u8|\.mpd|master\.txt|index[^/]*\.txt|/hls\d*/|/bl/|/manifest|/playlist|svsoapp\.nontongo\.win|\.mp4(\?|$)""",
+                        RegexOption.IGNORE_CASE
+                    )
+                    val adDomainsRegex = Regex(
+                        """ay267\.com|pyppo\.com|dtscout\.com|llvpn\.com|accountut\.com|histats\.com|whomeetstare\.com|popads\.net""",
+                        RegexOption.IGNORE_CASE
+                    )
+                    val ytNoiseRegex = Regex(
+                        """youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com|ytimg\.com""",
+                        RegexOption.IGNORE_CASE
+                    )
+                    val logIgnoreRegex = Regex(
+                        """api\.themoviedb\.org|sub\.vdrk\.site""",
+                        RegexOption.IGNORE_CASE
+                    )
+                    val junkRegex = Regex("""\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf|vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
+
+                    wv.settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        javaScriptCanOpenWindowsAutomatically = false
+                        setSupportMultipleWindows(false)
+                        userAgentString = ua
+                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    }
+                    android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+                    android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+
+                    wv.webChromeClient = object : WebChromeClient() {
+                        override fun onCreateWindow(
+                            view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?
+                        ): Boolean = false
+                    }
+
+                    val fakePopup = "try{window.open=function(){return {closed:false,focus:function(){},close:function(){},blur:function(){}}};}catch(e){}"
+                    val playJs = "(function(){" +
+                        "try{document.querySelectorAll('iframe[src*=\"youtube\"],div[style*=\"z-index: 999999\"],div[style*=\"z-index: 2147483647\"]').forEach(function(e){e.remove();});}catch(e){}" +
+                        "function fire(el){if(!el)return;try{el.click();}catch(e){}}" +
+                        "fire(document.getElementById('playBtn'));" +
+                        "fire(document.querySelector('.play-btn,.video-play-button,#playBtn'));" +
+                        "var v=document.querySelector('video');if(v){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){});}" +
+                        "})();"
+
+                    var taps = 0
+                    var tapStarted = false
+                    fun tap() {
+                        if (finished) return
+                        taps++
+                        try {
+                            wv.evaluateJavascript(fakePopup + playJs, null)
+                            // Chỉ chạm giả ở 3 lần đầu để kích hoạt player, tránh reset server vidnest đang dò
+                            if (taps <= 3) {
+                                val t = SystemClock.uptimeMillis()
+                                val d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
+                                val u = MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
+                                wv.dispatchTouchEvent(d)
+                                wv.dispatchTouchEvent(u)
+                                d.recycle(); u.recycle()
+                            }
+                        } catch (_: Exception) {
+                        }
+                        if (taps < 22) handler.postDelayed({ tap() }, 1800)
+                    }
+
+                    wv.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                            val u = request?.url?.toString() ?: return null
+
+                            // Chặn quảng cáo và YouTube telemetry để khỏi làm nghẽn WebView
+                            if (adDomainsRegex.containsMatchIn(u) || ytNoiseRegex.containsMatchIn(u)) {
+                                return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                            }
+
+                            // Cho phép TMDB / sub đi qua nhưng không làm bẩn log seen
+                            if (logIgnoreRegex.containsMatchIn(u)) {
+                                return null
+                            }
+
+                            if (!junkRegex.containsMatchIn(u)) {
+                                synchronized(seen) {
+                                    if (seen.size < 80) seen.add(u.take(220))
+                                }
+                            }
+
+                            val lower = u.lowercase()
+                            val isRealStream = streamRegex.containsMatchIn(u) &&
+                                !lower.contains("/embed/iframe_player/") &&
+                                !lower.contains("view1.php") &&
+                                !lower.contains("iframes-") &&
+                                !lower.contains("promox.vidnest.fun") &&
+                                !lower.contains(".vtt") &&
+                                !lower.contains(".srt") &&
+                                !lower.contains("favicon") &&
+                                !lower.contains("analytics")
+
+                            if (isRealStream) {
+                                val reqHeaders = request.requestHeaders ?: emptyMap()
+                                val realRef = reqHeaders.entries
+                                    .firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+                                    ?.value?.takeIf { it.isNotBlank() }
+                                    ?: referer
+                                val realOrigin = reqHeaders.entries
+                                    .firstOrNull { it.key.equals("Origin", ignoreCase = true) }
+                                    ?.value?.takeIf { it.isNotBlank() }
+                                    ?: extractOrigin(realRef)
+                                val realUa = reqHeaders.entries
+                                    .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                                    ?.value?.takeIf { it.isNotBlank() }
+                                    ?: ua
+                                val cookie = try {
+                                    android.webkit.CookieManager.getInstance()?.getCookie(u).orEmpty()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                                handler.post {
+                                    finish(SniffedStream(u, realRef, realOrigin, realUa, cookie))
+                                }
+                            }
+                            return null
+                        }
+
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            val u = request?.url?.toString() ?: return false
+                            if (adDomainsRegex.containsMatchIn(u) || ytNoiseRegex.containsMatchIn(u) || u.startsWith("intent://")) {
+                                return true
+                            }
+                            // Chỉ khóa chuyển hướng khung chính; cho phép iframe player bên trong tải bình thường
+                            if (!request.isForMainFrame) return false
+                            return !(u.contains("nontongo.win") || u.contains("svsoapp") || u.contains("vidnest.fun"))
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            if (!tapStarted) {
+                                tapStarted = true
+                                handler.postDelayed({ tap() }, 1000)
+                            }
+                        }
+                    }
+
+                    wv.measure(
+                        View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
+                    )
+                    wv.layout(0, 0, w, h)
+                    wv.translationX = -4000f
+                    try {
+                        act?.addContentView(wv, ViewGroup.LayoutParams(w, h))
+                    } catch (_: Exception) {
+                    }
+                    handler.postDelayed({ finish(null) }, 45_000L)
+                    cont.invokeOnCancellation { handler.post { finish(null) } }
+                    wv.loadUrl(pageUrl, mapOf("Referer" to referer))
+                } catch (e: Exception) {
+                    ClipboardLogger.logAndCopy("Sniff Exception", e.stackTraceToString().take(800))
+                    if (cont.isActive) cont.resumeWith(Result.success(null))
                 }
-                handler.postDelayed({ finish(null) }, 35_000L)
-                cont.invokeOnCancellation { handler.post { finish(null) } }
-                wv.loadUrl(pageUrl, mapOf("Referer" to referer))
-            } catch (e: Exception) {
-                ClipboardLogger.logAndCopy("Sniff Exception", e.stackTraceToString().take(800))
-                if (cont.isActive) cont.resumeWith(Result.success(null))
             }
         }
     }
-}
 
     // ==========================================
     // TRÍCH XUẤT STREAM & PHỤ ĐỀ (loadLinks - Strictly NontonGo-only)
@@ -987,7 +1017,7 @@ private suspend fun sniffStream(
                 isTv = isTv
             )
 
-            // 2. BƯỚC 1: TRÍCH XUẤT TRỰC TIẾP TỪ PLAYER NỘI BỘ NONTONGO (0.3 GIÂY, SẠCH QUẢNG CÁO 100%)
+            // 2. BƯỚC 1: TRÍCH XUẤT TRỰC TIẾP TỪ PLAYER NỘI BỘ NONTONGO
             val playerDirectUrls = mutableListOf<String>()
             if (isTv) {
                 val tvId = if (tmdbId > 0) tmdbId.toString() else imdbId
@@ -1014,10 +1044,8 @@ private suspend fun sniffStream(
                         headers = mapOf("User-Agent" to userAgent)
                     ).text
 
-                    // Quét phụ đề gốc từ HTML của NontonGo (.vtt, .srt)
                     extractSubtitlesFromHtml(playerHtml, nontonSubs)
 
-                    // Quét tất cả các server stream data-url="https://svsoapp.nontongo.win/bl/...#file.m3u8"
                     val streamUrlRegex = Regex("""data-url=["']([^"']+)["']""")
                     val matches = streamUrlRegex.findAll(playerHtml).map { it.groupValues[1] }.toList()
 
@@ -1039,24 +1067,24 @@ private suspend fun sniffStream(
                 }
             }
 
-            // 3. BƯỚC 2: NẾU BƯỚC 1 CHƯA RA, CHẠY SNIFFSTREAM WEBVIEW TRÊN NONTONGO (CHỈ DÙNG SERVER CỦA WEB)
+            // 3. BƯỚC 2: NẾU BƯỚC 1 CHƯA RA, CHẠY SNIFFSTREAM WEBVIEW (BỎ www. ĐỂ TRÁNH 301)
             val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
             if (!foundStream) {
-               val embedId = imdbId.ifBlank { tmdbId.toString() }
-               val fallbackPageUrl = if (isTv) {
-                   "https://www.nontongo.win/embed/tv/$embedId/$season/$episode"
-               } else {
-                    "https://www.nontongo.win/embed/movie/$embedId"
-                    }
-               val sniffed = sniffStream(fallbackPageUrl, "https://www.nontongo.win/", userAgent, seen)
-               if (sniffed != null) {
-                   val cleanStream = sniffed.url.substringBefore("#")
-                   emitStream(sniffed.copy(url = cleanStream), callback)
-                   ClipboardLogger.logAndCopy(
-                      "NontonGo Sniff Success",
-                      "Stream: $cleanStream\nReferer: ${sniffed.referer}\nOrigin: ${sniffed.origin}"
-                   )
-                   foundStream = true
+                val embedId = imdbId.ifBlank { tmdbId.toString() }
+                val fallbackPageUrl = if (isTv) {
+                    "https://nontongo.win/embed/tv/$embedId/$season/$episode"
+                } else {
+                    "https://nontongo.win/embed/movie/$embedId"
+                }
+                val sniffed = sniffStream(fallbackPageUrl, "https://nontongo.win/", userAgent, seen)
+                if (sniffed != null) {
+                    val cleanStream = sniffed.url.substringBefore("#")
+                    emitStream(sniffed.copy(url = cleanStream), callback)
+                    ClipboardLogger.logAndCopy(
+                        "NontonGo Sniff Success",
+                        "Stream: $cleanStream\nReferer: ${sniffed.referer}\nOrigin: ${sniffed.origin}"
+                    )
+                    foundStream = true
                 }
             }
 
@@ -1101,10 +1129,10 @@ private suspend fun sniffStream(
             }
 
             if (!foundStream) {
-                ClipboardLogger.logAndCopy(
-                    "NontonGo Failed",
-                    "Không lấy được stream.\nSeen URLs (${seen.size}):\n" + seen.takeLast(10).joinToString("\n")
-                )
+                val snap = synchronized(seen) {
+                    "Seen URLs (${seen.size}):\n" + seen.takeLast(12).joinToString("\n")
+                }
+                ClipboardLogger.logAndCopy("NontonGo Failed", "Không lấy được stream.\n$snap")
             }
         } finally {
             subPool.shutdownNow()
@@ -1114,49 +1142,77 @@ private suspend fun sniffStream(
     }
 
     private suspend fun emitStream(streamUrl: String, referer: String, callback: (ExtractorLink) -> Unit) {
-    val ref = referer.ifBlank { "https://nontongo.win/" }
-    emitStream(
-        SniffedStream(url = streamUrl, referer = ref, origin = extractOrigin(ref)),
-        callback
+        val ref = referer.ifBlank { "https://nontongo.win/" }
+        emitStream(
+            SniffedStream(url = streamUrl, referer = ref, origin = extractOrigin(ref), userAgent = userAgent),
+            callback
         )
     }
 
     private suspend fun emitStream(stream: SniffedStream, callback: (ExtractorLink) -> Unit) {
         val ref = stream.referer.ifBlank { "https://nontongo.win/" }
         val origin = stream.origin.ifBlank { extractOrigin(ref) }
+        val ua = stream.userAgent.ifBlank { userAgent }
         val headers = LinkedHashMap<String, String>()
-            headers["Referer"] = ref
-            headers["User-Agent"] = userAgent
+        headers["Referer"] = ref
+        headers["User-Agent"] = ua
         if (origin.isNotBlank()) headers["Origin"] = origin
         if (stream.cookie.isNotBlank()) headers["Cookie"] = stream.cookie
 
-        val m3u8Links = try {
-            M3u8Helper.generateM3u8(
-                source = name,
-                streamUrl = stream.url,
-                referer = ref,
-                headers = headers
-            )
-        } catch (_: Exception) {
-            emptyList()
+        val lower = stream.url.lowercase()
+        val linkType = when {
+            lower.contains(".mpd") -> ExtractorLinkType.DASH
+            lower.contains(".m3u8") || lower.contains("master.txt") || lower.contains("/hls") || lower.contains("/bl/") || lower.contains("svsoapp") ->
+                ExtractorLinkType.M3U8
+            else -> ExtractorLinkType.VIDEO
         }
 
-        if (m3u8Links.isNotEmpty()) {
-            ClipboardLogger.logAndCopy("NontonGo Multi-Qualities", "Bắt được ${m3u8Links.size} chất lượng")
-            m3u8Links.forEach(callback)
-        } else {
-            callback.invoke(
-                newExtractorLink(
-                   source = name,
-                   name = "$name Auto HLS",
-                   url = stream.url,
-                   type = ExtractorLinkType.M3U8
+        // 1. Luôn phát trước link gốc (Auto) kèm đúng header bắt từ WebView
+        callback.invoke(
+            newExtractorLink(
+                source = name,
+                name = if (linkType == ExtractorLinkType.M3U8) "$name Auto HLS" else "$name Direct",
+                url = stream.url,
+                type = linkType
             ) {
                 this.referer = ref
                 this.headers = headers
                 this.quality = Qualities.P1080.value
-              }
-            )
+            }
+        )
+
+        // 2. Chỉ tách chất lượng phụ cho HLS, loại bỏ iframes- trick-play và giữ nguyên header (tránh lỗi 2001)
+        if (linkType == ExtractorLinkType.M3U8) {
+            val m3u8Links = try {
+                M3u8Helper.generateM3u8(
+                    source = name,
+                    streamUrl = stream.url,
+                    referer = ref,
+                    headers = headers
+                )
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val valid = m3u8Links.filter {
+                it.url != stream.url && !it.url.contains("iframes-", ignoreCase = true)
+            }
+            if (valid.isNotEmpty()) {
+                ClipboardLogger.logAndCopy("NontonGo Multi-Qualities", "Đã giữ ${valid.size} chất lượng hợp lệ")
+                valid.forEach { link ->
+                    callback.invoke(
+                        newExtractorLink(
+                            source = name,
+                            name = link.name,
+                            url = link.url,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = ref
+                            this.headers = headers
+                            this.quality = link.quality
+                        }
+                    )
+                }
+            }
         }
     }
 
