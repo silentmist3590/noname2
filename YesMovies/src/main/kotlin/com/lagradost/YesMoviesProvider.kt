@@ -46,7 +46,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
 class YesMoviesProvider : MainAPI() {
-    override var mainUrl = "https://yesmovies.press"
+    override var mainUrl = "https://yesmovie.live"
     override var name = "YesMovies"
     override val hasMainPage = true
     override var lang = "en"
