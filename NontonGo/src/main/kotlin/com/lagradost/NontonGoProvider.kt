@@ -717,14 +717,16 @@ class NontonGoProvider : MainAPI() {
     )
 
     // ==========================================
-    // KHỐI BẮT LINK BẰNG WEBVIEW (ĐÃ VÁ VIDNEST, IFRAME, HEADER & LỖI 2001)
+    // KHỐI BẮT LINK NontonGo API v4 (MIX / HD / VIP + Đệ quy player-backup + Probe MIME + WebView)
     // ==========================================
     private data class SniffedStream(
         val url: String,
         val referer: String,
         val origin: String,
         val userAgent: String = "",
-        val cookie: String = ""
+        val cookie: String = "",
+        val linkType: ExtractorLinkType? = null,
+        val label: String = ""
     )
 
     private fun extractOrigin(url: String): String {
@@ -736,12 +738,137 @@ class NontonGoProvider : MainAPI() {
         }
     }
 
+    private fun unescapeHtmlUrl(raw: String): String =
+        raw.replace("&amp;", "&").replace("&#038;", "&").replace("\\/", "/").trim()
+
+    private fun probeStreamType(
+        client: OkHttpClient,
+        streamUrl: String,
+        fragmentHint: String,
+        referer: String,
+        origin: String,
+        ua: String
+    ): ExtractorLinkType? {
+        return try {
+            val rb = Request.Builder()
+                .url(streamUrl)
+                .get()
+                .header("Range", "bytes=0-127")
+                .header("User-Agent", ua)
+                .header("Referer", referer)
+            if (origin.isNotBlank()) rb.header("Origin", origin)
+            client.newCall(rb.build()).execute().use { resp ->
+                if (resp.code !in 200..206) {
+                    ClipboardLogger.log("NontonGo Probe", "Bỏ qua HTTP ${resp.code}: ${streamUrl.take(90)}")
+                    return@use null
+                }
+                val ctype = resp.header("Content-Type").orEmpty().lowercase()
+                if (ctype.contains("text/html") || ctype.contains("application/json")) {
+                    ClipboardLogger.log("NontonGo Probe", "Bỏ qua $ctype: ${streamUrl.take(90)}")
+                    return@use null
+                }
+                val buf = ByteArray(128)
+                val n = resp.body?.byteStream()?.read(buf) ?: 0
+                if (n <= 0) return@use null
+                val head = String(buf, 0, n, Charsets.ISO_8859_1).trimStart()
+                if (head.startsWith("<!doctype", true) || head.startsWith("<html", true) || head.startsWith("{")) {
+                    return@use null
+                }
+                val fragLower = fragmentHint.lowercase()
+                val urlLower = streamUrl.lowercase()
+                when {
+                    head.startsWith("#EXTM3U") || ctype.contains("mpegurl") || ctype.contains("m3u8") ->
+                        ExtractorLinkType.M3U8
+                    head.contains("<MPD", true) || ctype.contains("dash") || urlLower.contains(".mpd") ->
+                        ExtractorLinkType.DASH
+                    ctype.contains("video/") || head.contains("ftyp") ->
+                        ExtractorLinkType.VIDEO
+                    fragLower.endsWith(".mp4") || urlLower.contains(".mp4") ->
+                        ExtractorLinkType.VIDEO
+                    fragLower.endsWith(".m3u8") || urlLower.contains(".m3u8") || urlLower.contains("master.txt") ->
+                        ExtractorLinkType.M3U8
+                    else -> null
+                }
+            }
+        } catch (e: Exception) {
+            ClipboardLogger.log("NontonGo Probe", "Lỗi probe: ${e.message}")
+            null
+        }
+    }
+
+    private fun isNestedPlayerUrl(url: String): Boolean {
+        val l = url.lowercase()
+        return l.contains("player-backup.php") ||
+            l.contains("player.php") ||
+            l.contains("load.php") ||
+            l.contains("view1.php") ||
+            l.contains("viewtv.php") ||
+            (l.contains("nontongo.win") && l.contains("/embed/"))
+    }
+
+    private fun discoverWatchTargets(
+        embedUrls: List<String>,
+        client: OkHttpClient,
+        ua: String
+    ): Pair<List<String>, List<String>> {
+        val directPages = LinkedHashSet<String>()
+        val webViewTargets = LinkedHashSet<String>()
+        val serverRegex = Regex(""""name"\s*:\s*"([^"]+)"\s*,\s*"url"\s*:\s*"(https?://[^"]+/watch/[^"]+)"""")
+        val iframeRegex = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+
+        for (embedUrl in embedUrls.distinct()) {
+            try {
+                val html = client.newCall(
+                    Request.Builder().url(embedUrl)
+                        .header("User-Agent", ua)
+                        .header("Referer", "https://nontongo.win/")
+                        .build()
+                ).execute().use { if (it.isSuccessful) it.body?.string().orEmpty() else "" }
+                if (html.isBlank()) continue
+
+                val watchPairs = serverRegex.findAll(html).map {
+                    it.groupValues[1] to unescapeHtmlUrl(it.groupValues[2])
+                }.toList()
+
+                for ((srvName, watchUrl) in watchPairs) {
+                    try {
+                        val wHtml = client.newCall(
+                            Request.Builder().url(watchUrl)
+                                .header("User-Agent", ua)
+                                .header("Referer", embedUrl)
+                                .build()
+                        ).execute().use { if (it.isSuccessful) it.body?.string().orEmpty() else "" }
+
+                        val iframes = iframeRegex.findAll(wHtml)
+                            .map { unescapeHtmlUrl(it.groupValues[1]) }
+                            .filter { it.startsWith("http") && !it.contains("youtube", true) && !it.contains("youtu.be", true) }
+                            .toList()
+
+                        for (ifr in iframes) {
+                            ClipboardLogger.log("NontonGo Server", "$srvName -> ${ifr.take(120)}")
+                            if (ifr.contains("01aus/load.php") || ifr.contains("01aus/player.php") || ifr.contains("player-backup.php")) {
+                                directPages.add(ifr)
+                            }
+                            if (ifr.contains("usa.nontongo.win/embed/") || ifr.contains("viewtv.php") || ifr.contains("view1.php")) {
+                                webViewTargets.add(ifr)
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return directPages.toList() to webViewTargets.toList()
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun sniffStream(
         pageUrl: String,
         referer: String,
         ua: String,
-        seen: MutableList<String>
+        seen: MutableList<String>,
+        timeoutMs: Long = 28_000L
     ): SniffedStream? {
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
@@ -772,13 +899,12 @@ class NontonGoProvider : MainAPI() {
                         if (cont.isActive) cont.resumeWith(Result.success(res))
                     }
 
-                    // Mở rộng regex bắt HLS/MPD/master.txt/index.txt/MP4 và svsoapp
                     val streamRegex = Regex(
-                        """\.m3u8|\.mpd|master\.txt|index[^/]*\.txt|/hls\d*/|/bl/|/manifest|/playlist|svsoapp\.nontongo\.win|\.mp4(\?|$)""",
+                        """\.m3u8|\.mpd|master\.txt|index[^/]*\.txt|/hls\d*/|/bl/|/cdn/|/manifest|/playlist|svsoapp\.nontongo\.win|southlong\.nontongo\.win|\.mp4(\?|$)""",
                         RegexOption.IGNORE_CASE
                     )
                     val adDomainsRegex = Regex(
-                        """ay267\.com|pyppo\.com|dtscout\.com|llvpn\.com|accountut\.com|histats\.com|whomeetstare\.com|popads\.net""",
+                        """ay267\.com|pyppo\.com|dtscout\.com|llvpn\.com|accountut\.com|histats\.com|whomeetstare\.com|popads\.net|acscdn\.com|disable-devtool""",
                         RegexOption.IGNORE_CASE
                     )
                     val ytNoiseRegex = Regex(
@@ -786,7 +912,7 @@ class NontonGoProvider : MainAPI() {
                         RegexOption.IGNORE_CASE
                     )
                     val logIgnoreRegex = Regex(
-                        """api\.themoviedb\.org|sub\.vdrk\.site""",
+                        """api\.themoviedb\.org|sub\.vdrk\.site|sub\.wyzie\.io|cdn-cgi/rum""",
                         RegexOption.IGNORE_CASE
                     )
                     val junkRegex = Regex("""\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf|vtt|srt)(\?|$)""", RegexOption.IGNORE_CASE)
@@ -825,7 +951,6 @@ class NontonGoProvider : MainAPI() {
                         taps++
                         try {
                             wv.evaluateJavascript(fakePopup + playJs, null)
-                            // Chỉ chạm giả ở 3 lần đầu để kích hoạt player, tránh reset server vidnest đang dò
                             if (taps <= 3) {
                                 val t = SystemClock.uptimeMillis()
                                 val d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
@@ -836,23 +961,18 @@ class NontonGoProvider : MainAPI() {
                             }
                         } catch (_: Exception) {
                         }
-                        if (taps < 22) handler.postDelayed({ tap() }, 1800)
+                        if (taps < 15) handler.postDelayed({ tap() }, 1800)
                     }
 
                     wv.webViewClient = object : WebViewClient() {
                         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                             val u = request?.url?.toString() ?: return null
-
-                            // Chặn quảng cáo và YouTube telemetry để khỏi làm nghẽn WebView
                             if (adDomainsRegex.containsMatchIn(u) || ytNoiseRegex.containsMatchIn(u)) {
                                 return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                             }
-
-                            // Cho phép TMDB / sub đi qua nhưng không làm bẩn log seen
                             if (logIgnoreRegex.containsMatchIn(u)) {
                                 return null
                             }
-
                             if (!junkRegex.containsMatchIn(u)) {
                                 synchronized(seen) {
                                     if (seen.size < 80) seen.add(u.take(220))
@@ -863,8 +983,12 @@ class NontonGoProvider : MainAPI() {
                             val isRealStream = streamRegex.containsMatchIn(u) &&
                                 !lower.contains("/embed/iframe_player/") &&
                                 !lower.contains("view1.php") &&
+                                !lower.contains("viewtv.php") &&
                                 !lower.contains("iframes-") &&
                                 !lower.contains("promox.vidnest.fun") &&
+                                !lower.contains("cdn.jsdelivr.net") &&
+                                !lower.contains("cdnjs.cloudflare.com") &&
+                                !lower.contains("cdn.tailwindcss.com") &&
                                 !lower.contains(".vtt") &&
                                 !lower.contains(".srt") &&
                                 !lower.contains("favicon") &&
@@ -890,7 +1014,7 @@ class NontonGoProvider : MainAPI() {
                                     ""
                                 }
                                 handler.post {
-                                    finish(SniffedStream(u, realRef, realOrigin, realUa, cookie))
+                                    finish(SniffedStream(u, realRef, realOrigin, realUa, cookie, label = "WebView"))
                                 }
                             }
                             return null
@@ -901,7 +1025,6 @@ class NontonGoProvider : MainAPI() {
                             if (adDomainsRegex.containsMatchIn(u) || ytNoiseRegex.containsMatchIn(u) || u.startsWith("intent://")) {
                                 return true
                             }
-                            // Chỉ khóa chuyển hướng khung chính; cho phép iframe player bên trong tải bình thường
                             if (!request.isForMainFrame) return false
                             return !(u.contains("nontongo.win") || u.contains("svsoapp") || u.contains("vidnest.fun"))
                         }
@@ -924,7 +1047,7 @@ class NontonGoProvider : MainAPI() {
                         act?.addContentView(wv, ViewGroup.LayoutParams(w, h))
                     } catch (_: Exception) {
                     }
-                    handler.postDelayed({ finish(null) }, 45_000L)
+                    handler.postDelayed({ finish(null) }, timeoutMs)
                     cont.invokeOnCancellation { handler.post { finish(null) } }
                     wv.loadUrl(pageUrl, mapOf("Referer" to referer))
                 } catch (e: Exception) {
@@ -997,14 +1120,21 @@ class NontonGoProvider : MainAPI() {
 
         ClipboardLogger.logAndCopy("NontonGo Load", "Bắt đầu lấy stream: ID=$imdbId, TMDB=$tmdbId, TV=$isTv (S$season E$episode)")
 
+        val probeClient = subHttpClient.newBuilder()
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+
         val subPool = Executors.newFixedThreadPool(4)
         val nontonSubs = mutableListOf<Pair<String, String>>()
         val seenSubUrls = HashSet<String>()
+        val seenStreamUrls = HashSet<String>()
         var foundStream = false
         var subCount = 0
 
         try {
-            // 1. Khởi chạy song song OpenSubtitles (2 VI + 1 EN) & SubDL (2 VI + 1 EN) ngay từ đầu
+            // 1. Khởi chạy song song OpenSubtitles (2 VI + 1 EN) & SubDL (2 VI + 1 EN)
             val extSubFuture = NontonGoSubtitles.submitAll(
                 pool = subPool,
                 client = subHttpClient,
@@ -1017,48 +1147,85 @@ class NontonGoProvider : MainAPI() {
                 isTv = isTv
             )
 
-            // 2. BƯỚC 1: TRÍCH XUẤT TRỰC TIẾP TỪ PLAYER NỘI BỘ NONTONGO
-            val playerDirectUrls = mutableListOf<String>()
-            if (isTv) {
-                val tvId = if (tmdbId > 0) tmdbId.toString() else imdbId
-                if (tvId.isNotBlank()) {
-                    playerDirectUrls.add("https://nontongo.win/01aus/player.php?id=$tvId&type=tv&season=$season&episode=$episode&autoplay=true")
-                }
-                if (imdbId.isNotBlank() && imdbId != tvId) {
-                    playerDirectUrls.add("https://nontongo.win/01aus/player.php?id=$imdbId&type=tv&season=$season&episode=$episode&autoplay=true")
-                }
-            } else {
-                if (imdbId.isNotBlank()) {
-                    playerDirectUrls.add("https://nontongo.win/01aus/player.php?id=$imdbId&type=movie&autoplay=true")
-                }
-                if (tmdbId > 0) {
-                    playerDirectUrls.add("https://nontongo.win/01aus/player.php?id=$tmdbId&type=movie&autoplay=true")
+            // 2. Tạo danh sách ID chuẩn theo tài liệu nontongo.win (ưu tiên TMDB số, dự phòng IMDB tt...)
+            val ids = LinkedHashSet<String>()
+            if (tmdbId > 0) ids.add(tmdbId.toString())
+            if (imdbId.isNotBlank()) ids.add(imdbId)
+
+            val embedUrls = ArrayList<String>()
+            val playerQueue = ArrayDeque<Pair<String, Int>>()
+            val visitedPages = HashSet<String>()
+
+            for (id in ids) {
+                if (isTv) {
+                    embedUrls.add("https://nontongo.win/embed/tv/$id/$season/$episode")
+                    embedUrls.add("https://nontongo.win/embed/tv/?id=$id&s=$season&e=$episode")
+                    playerQueue.add("https://nontongo.win/01aus/player.php?id=$id&type=tv&season=$season&episode=$episode&autoplay=true" to 0)
+                    playerQueue.add("https://usa.nontongo.win/01baltic/player-backup.php?id=$id&type=tv&season=$season&episode=$episode" to 0)
+                } else {
+                    embedUrls.add("https://nontongo.win/embed/movie/$id")
+                    playerQueue.add("https://nontongo.win/01aus/player.php?id=$id&type=movie&autoplay=true" to 0)
+                    playerQueue.add("https://usa.nontongo.win/01baltic/player-backup.php?id=$id&type=movie" to 0)
                 }
             }
 
-            for (directUrl in playerDirectUrls.distinct()) {
+            // 3. Khám phá 3 server (/watch/ -> NontonGo MIX / HD / VIP) từ trang embed chính thức
+            val (discoveredDirect, discoveredWebView) = discoverWatchTargets(embedUrls.take(2), probeClient, userAgent)
+            for (d in discoveredDirect) {
+                playerQueue.addFirst(d to 0)
+            }
+
+            // 4. BƯỚC 1: Quét trực tiếp 01aus/player.php & đệ quy sang 01baltic/player-backup.php (probe HTTP 200/206 + MIME thật)
+            val dataUrlRegex = Regex("""data-url=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            while (playerQueue.isNotEmpty()) {
+                val (pageUrl, depth) = playerQueue.removeFirst()
+                if (!visitedPages.add(pageUrl)) continue
                 try {
+                    val pageRef = if (pageUrl.contains("usa.nontongo.win")) "https://usa.nontongo.win/" else "https://nontongo.win/"
+                    val pageOrigin = extractOrigin(pageUrl).ifBlank { "https://nontongo.win" }
                     val playerHtml = app.get(
-                        directUrl,
-                        referer = "https://nontongo.win/",
+                        pageUrl,
+                        referer = pageRef,
                         headers = mapOf("User-Agent" to userAgent)
                     ).text
 
                     extractSubtitlesFromHtml(playerHtml, nontonSubs)
 
-                    val streamUrlRegex = Regex("""data-url=["']([^"']+)["']""")
-                    val matches = streamUrlRegex.findAll(playerHtml).map { it.groupValues[1] }.toList()
+                    val rawMatches = dataUrlRegex.findAll(playerHtml).map { unescapeHtmlUrl(it.groupValues[1]) }.toList()
+                    var serverIdx = 0
+                    for (raw in rawMatches) {
+                        if (!raw.startsWith("http")) continue
+                        val cleanUrl = raw.substringBefore("#").trim()
+                        val fragHint = if (raw.contains("#")) raw.substringAfter("#") else ""
 
-                    for (matched in matches) {
-                        val cleanUrl = matched.substringBefore("#").trim()
-                        if (cleanUrl.startsWith("http") && (cleanUrl.contains("svsoapp") || cleanUrl.contains("/bl/") || cleanUrl.contains(".m3u8"))) {
-                            foundStream = true
-                            emitStream(cleanUrl, directUrl, callback)
+                        // Nếu data-url là trang player dự phòng (ví dụ usa.nontongo.win/01baltic/player-backup.php) thì mở tiếp
+                        if (isNestedPlayerUrl(cleanUrl)) {
+                            if (depth < 2 && cleanUrl !in visitedPages) {
+                                playerQueue.addLast(cleanUrl to (depth + 1))
+                                ClipboardLogger.log("NontonGo Backup", "Mở tiếp: ${cleanUrl.take(100)}")
+                            }
+                            continue
                         }
-                    }
 
+                        if (!seenStreamUrls.add(cleanUrl)) continue
+                        val detectedType = probeStreamType(probeClient, cleanUrl, fragHint, pageUrl, pageOrigin, userAgent)
+                            ?: continue
+
+                        serverIdx++
+                        val tag = if (pageUrl.contains("player-backup")) "VIP" else "HD"
+                        val sniffed = SniffedStream(
+                            url = cleanUrl,
+                            referer = pageRef,
+                            origin = pageOrigin,
+                            userAgent = userAgent,
+                            linkType = detectedType,
+                            label = "$tag #$serverIdx"
+                        )
+                        emitStream(sniffed, callback)
+                        foundStream = true
+                    }
                     if (foundStream) {
-                        ClipboardLogger.logAndCopy("NontonGo Success", "Đã lấy thành công stream trực tiếp từ $directUrl")
+                        ClipboardLogger.logAndCopy("NontonGo Success", "Đã lấy link trực tiếp (HTTP 200/206) từ $pageUrl")
                         break
                     }
                 } catch (e: Exception) {
@@ -1067,28 +1234,43 @@ class NontonGoProvider : MainAPI() {
                 }
             }
 
-            // 3. BƯỚC 2: NẾU BƯỚC 1 CHƯA RA, CHẠY SNIFFSTREAM WEBVIEW (BỎ www. ĐỂ TRÁNH 301)
+            // 5. BƯỚC 2: Fallback WebView lần lượt qua VIP (usa.nontongo.win) -> MIX (viewtv/view1) -> embed gốc
             val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
             if (!foundStream) {
-                val embedId = imdbId.ifBlank { tmdbId.toString() }
-                val fallbackPageUrl = if (isTv) {
-                    "https://nontongo.win/embed/tv/$embedId/$season/$episode"
-                } else {
-                    "https://nontongo.win/embed/movie/$embedId"
+                val targets = LinkedHashSet<String>()
+                // Ưu tiên usa.nontongo.win (VIP) trước vì nhẹ hơn vidnest.fun
+                for (t in discoveredWebView) {
+                    if (t.contains("usa.nontongo.win")) targets.add(t)
                 }
-                val sniffed = sniffStream(fallbackPageUrl, "https://nontongo.win/", userAgent, seen)
-                if (sniffed != null) {
-                    val cleanStream = sniffed.url.substringBefore("#")
-                    emitStream(sniffed.copy(url = cleanStream), callback)
-                    ClipboardLogger.logAndCopy(
-                        "NontonGo Sniff Success",
-                        "Stream: $cleanStream\nReferer: ${sniffed.referer}\nOrigin: ${sniffed.origin}"
-                    )
-                    foundStream = true
+                for (t in discoveredWebView) targets.add(t)
+                embedUrls.firstOrNull()?.let { targets.add(it) }
+
+                for (targetUrl in targets.take(3)) {
+                    val targetRef = if (targetUrl.contains("usa.nontongo.win")) "https://usa.nontongo.win/" else "https://nontongo.win/"
+                    val sniffed = sniffStream(targetUrl, targetRef, userAgent, seen, timeoutMs = 25_000L)
+                    if (sniffed != null) {
+                        val cleanStream = sniffed.url.substringBefore("#")
+                        val realOrigin = sniffed.origin.ifBlank { extractOrigin(sniffed.referer) }
+                        val probedType = probeStreamType(
+                            probeClient,
+                            cleanStream,
+                            if (sniffed.url.contains("#")) sniffed.url.substringAfter("#") else "",
+                            sniffed.referer,
+                            realOrigin,
+                            sniffed.userAgent.ifBlank { userAgent }
+                        )
+                        emitStream(sniffed.copy(url = cleanStream, linkType = probedType), callback)
+                        ClipboardLogger.logAndCopy(
+                            "NontonGo Sniff Success",
+                            "Target: $targetUrl\nStream: $cleanStream\nType: ${probedType ?: "auto"}\nReferer: ${sniffed.referer}\nOrigin: $realOrigin"
+                        )
+                        foundStream = true
+                        break
+                    }
                 }
             }
 
-            // 4. Gom & trả phụ đề theo thứ tự ưu tiên: Tiếng Việt (OpenSubs/SubDL + NontonGo) -> English -> ngôn ngữ khác
+            // 6. Gom & trả phụ đề theo thứ tự ưu tiên: Tiếng Việt (OpenSubs/SubDL + NontonGo) -> English -> ngôn ngữ khác
             val extSubs = NontonGoSubtitles.awaitResults(extSubFuture)
             for (sub in extSubs.filter { it.langCode == "vi" }) {
                 if (seenSubUrls.add(sub.url)) {
@@ -1160,18 +1342,25 @@ class NontonGoProvider : MainAPI() {
         if (stream.cookie.isNotBlank()) headers["Cookie"] = stream.cookie
 
         val lower = stream.url.lowercase()
-        val linkType = when {
+        val linkType = stream.linkType ?: when {
             lower.contains(".mpd") -> ExtractorLinkType.DASH
-            lower.contains(".m3u8") || lower.contains("master.txt") || lower.contains("/hls") || lower.contains("/bl/") || lower.contains("svsoapp") ->
+            lower.contains(".m3u8") || lower.contains("master.txt") || lower.contains("/bl/") || lower.contains("svsoapp") ->
                 ExtractorLinkType.M3U8
             else -> ExtractorLinkType.VIDEO
         }
 
-        // 1. Luôn phát trước link gốc (Auto) kèm đúng header bắt từ WebView
+        val tag = if (stream.label.isNotBlank()) " [${stream.label}]" else ""
+        val displayName = when (linkType) {
+            ExtractorLinkType.M3U8 -> "$name$tag Auto HLS"
+            ExtractorLinkType.DASH -> "$name$tag DASH"
+            else -> "$name$tag MP4"
+        }
+
+        // 1. Luôn phát trước link gốc (đã xác minh HTTP/MIME) kèm header thật
         callback.invoke(
             newExtractorLink(
                 source = name,
-                name = if (linkType == ExtractorLinkType.M3U8) "$name Auto HLS" else "$name Direct",
+                name = displayName,
                 url = stream.url,
                 type = linkType
             ) {
@@ -1181,7 +1370,7 @@ class NontonGoProvider : MainAPI() {
             }
         )
 
-        // 2. Chỉ tách chất lượng phụ cho HLS, loại bỏ iframes- trick-play và giữ nguyên header (tránh lỗi 2001)
+        // 2. Chỉ tách chất lượng phụ cho HLS thật (bỏ iframes- và giữ nguyên header để tránh lỗi 2001)
         if (linkType == ExtractorLinkType.M3U8) {
             val m3u8Links = try {
                 M3u8Helper.generateM3u8(
