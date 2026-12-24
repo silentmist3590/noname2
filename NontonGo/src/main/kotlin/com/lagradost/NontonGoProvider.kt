@@ -719,7 +719,6 @@ class NontonGoProvider : MainAPI() {
     // ==========================================
     // KHỐI BẮT LINK BẰNG WEBVIEW (ĐÃ ĐƯỢC VÁ LỖI CHẶN QUẢNG CÁO)
     // ==========================================
-    @SuppressLint("SetJavaScriptEnabled")
     private data class SniffedStream(
     val url: String,
     val referer: String,
@@ -735,7 +734,7 @@ private fun extractOrigin(url: String): String {
         ""
     }
 }
-
+@SuppressLint("SetJavaScriptEnabled")
 private suspend fun sniffStream(
     pageUrl: String,
     referer: String,
@@ -750,7 +749,7 @@ private suspend fun sniffStream(
             val ctx = act ?: appCtx
             if (ctx == null) {
                 ClipboardLogger.logAndCopy("Sniff", "Không có Context để tạo WebView")
-                if (cont.isActive) cont.resume(null, null)
+                if (cont.isActive) cont.resumeWith(Result.success(null))
                 return@post
             }
             try {
@@ -768,7 +767,7 @@ private suspend fun sniffStream(
                         wv.destroy()
                     } catch (_: Exception) {
                     }
-                    if (cont.isActive) cont.resume(res, null)
+                    if (cont.isActive) cont.resumeWith(Result.success(res))
                 }
 
                 // Bắt HLS/MPD/master.txt/svsoapp, loại trừ phụ đề và YouTube
@@ -900,7 +899,7 @@ private suspend fun sniffStream(
                 wv.loadUrl(pageUrl, mapOf("Referer" to referer))
             } catch (e: Exception) {
                 ClipboardLogger.logAndCopy("Sniff Exception", e.stackTraceToString().take(800))
-                if (cont.isActive) cont.resume(null, null)
+                if (cont.isActive) cont.resumeWith(Result.success(null))
             }
         }
     }
